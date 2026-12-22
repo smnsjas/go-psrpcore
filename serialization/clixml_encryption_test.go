@@ -2,6 +2,7 @@ package serialization
 
 import (
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
@@ -37,8 +38,12 @@ func TestSecureString_Encryption(t *testing.T) {
 	ser := NewSerializerWithEncryption(provider)
 
 	// 3. Create SecureString
-	raw := []byte("secret")
-	ss := objects.NewSecureStringFromEncrypted(raw)
+	ss, err := objects.NewSecureString("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Clear()
+	defer ser.Close()
 
 	// 4. Serialize
 	encoded, err := ser.Serialize(ss)
@@ -60,6 +65,7 @@ func TestSecureString_Encryption(t *testing.T) {
 
 	// 5. Deserializer with provider
 	deser := NewDeserializerWithEncryption(provider)
+	defer deser.Close()
 
 	// 6. Deserialize
 	items, err := deser.Deserialize(encoded)
@@ -77,21 +83,14 @@ func TestSecureString_Encryption(t *testing.T) {
 		t.Fatalf("expected *SecureString, got %T", items[0])
 	}
 
-	// Verify decrypted content matches original "secret" which is "c2VjcmV0" in base64 or just bytes
-	// Wait, NewSecureStringFromEncrypted takes bytes.
-	// Our mock Decrypt returns "secret".
-	// The implementation calls NewSecureString(string(decrypted)).
-	// So implementation treats decrypted data as plaintext string.
-	// Let's check objects.go again to see what NewSecureString does.
-	// It generates a random key and encrypts it locally.
-	// So we can't compare bytes directly. We need to Decrypt() the result.
-
+	defer outSS.Clear()
 	decryptedBytes, err := outSS.Decrypt()
 	if err != nil {
 		t.Fatalf("outSS.Decrypt failed: %v", err)
 	}
+	defer clear(decryptedBytes)
 	if string(decryptedBytes) != "secret" {
-		t.Errorf("expected 'secret', got '%s'", string(decryptedBytes))
+		t.Error("secure value did not round trip")
 	}
 }
 
@@ -105,9 +104,9 @@ func TestScriptBlock_Serialization(t *testing.T) {
 		t.Fatalf("Serialize failed: %v", err)
 	}
 
-	// Verify <SB> tag
-	if !strings.Contains(string(encoded), "<SB>") {
-		t.Errorf("expected <SB> tag, got %s", encoded)
+	// ScriptBlock has its own tag, distinct from signed bytes.
+	if !strings.Contains(string(encoded), "<SBK>") {
+		t.Errorf("expected <SBK> tag, got %s", encoded)
 	}
 	if !strings.Contains(string(encoded), "Get-Process") {
 		t.Errorf("expected script text, got %s", encoded)
@@ -131,5 +130,42 @@ func TestScriptBlock_Serialization(t *testing.T) {
 
 	if outSB.Text != sb.Text {
 		t.Errorf("expected '%s', got '%s'", sb.Text, outSB.Text)
+	}
+}
+
+func TestSecureValuesWithoutProvider(t *testing.T) {
+	ss, err := objects.NewSecureString("fixture value")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Clear()
+	s := NewSerializer()
+	defer s.Close()
+	for _, v := range []any{ss, objects.NewPSCredential("fixture user", ss)} {
+		data, encodeErr := s.SerializeRaw(v)
+		if len(data) != 0 || !errors.Is(encodeErr, ErrNoSessionKey) {
+			t.Errorf("unprotected %T: %v", v, encodeErr)
+		}
+	}
+	d := NewDeserializer()
+	defer d.Close()
+	if _, decodeErr := d.Deserialize([]byte(`<SS>AA==</SS>`)); !errors.Is(decodeErr, ErrNoSessionKey) {
+		t.Error("no session error on read")
+	}
+}
+
+func TestClearedSecureValueFails(t *testing.T) {
+	ss, err := objects.NewSecureString("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSerializerWithEncryption(&mockEncryptor{})
+	defer s.Close()
+	if _, encodeErr := s.SerializeRaw(ss); encodeErr != nil {
+		t.Fatalf("empty secure value: %v", encodeErr)
+	}
+	ss.Clear()
+	if _, encodeErr := s.SerializeRaw(ss); encodeErr == nil {
+		t.Error("cleared secure value was sent")
 	}
 }

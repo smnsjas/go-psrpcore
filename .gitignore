@@ -6,9 +6,9 @@
 *.dylib
 
 # Compiled Go binaries (no extension on macOS/Linux)
-psrp-client
-psrp-client-*
-psrp-test
+/psrp-client
+/psrp-client-*
+/psrp-test
 
 # Test binary, built with `go test -c`
 *.test

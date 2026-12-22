@@ -14,30 +14,17 @@ Build and test with Go 1.27.5. This is the only supported toolchain.
 
 <!-- markdownlint-disable MD013 -->
 This library implements the [MS-PSRP](https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/)
-protocol following the **sans-IO** pattern. It handles PSRP protocol logic
-only—consumers provide their own transport layer.
+protocol. Applications own the network connection or child process. The
+`outofproc` adapter handles PowerShell packet framing. The pool routes
+messages to individual pipelines and dispatches interactive host calls.
 <!-- markdownlint-enable MD013 -->
-
-```text
-Your Application
-       │
-       ▼
-┌─────────────┐
-│   go-psrp   │  ◄── Protocol logic (this library)
-└──────┬──────┘
-       │ io.ReadWriter
-       ▼
-┌─────────────┐
-│  Transport  │  ◄── You provide: WSMan, SSH, VMBus, etc.
-└─────────────┘
-```
 
 ## Features
 
 - **Transport-agnostic** - Works over any bidirectional byte stream
-- **Full PSRP support** - RunspacePools, Pipelines, Host callbacks
+- Runspace pools, pipelines and a subset of interactive host methods
 - **Object serialization** - CLIXML encode/decode for PowerShell objects
-- **SecureString support** - Encrypted credential handling
+- Secure strings and credentials on authenticated sessions with a negotiated key
 - **Streaming output** - Progress, Debug, Verbose, Warning, Error,
   Information records
 - **Availability Monitoring** - Tracks available runspaces on the server via
@@ -53,46 +40,85 @@ go get github.com/smnsjas/go-psrpcore
 
 ## Quick Start
 
+With PowerShell 7 on PATH, run `go run ./cmd/psrp-client` from this
+checkout. It starts a local server, invokes Get-Date, checks the returned
+DateTime and closes the child. Set `PWSH_PATH` to use a particular executable.
+
+For an existing fragment transport, this example runs one command with a
+bounded result. The caller owns the transport and supplies a context with a
+deadline. Use an adapter for a raw PowerShell process or a network channel.
+
 ```go
-package main
+package example
 
 import (
     "context"
-    "fmt"
+    "errors"
     "io"
+    "time"
 
-    "github.com/smnsjas/go-psrpcore"
+    "github.com/google/uuid"
+    "github.com/smnsjas/go-psrpcore/runspace"
 )
 
-func main() {
-    // You provide the transport (this example assumes you have one)
-    var transport io.ReadWriter = getYourTransport()
-
-    // Create a client
-    client := psrp.NewClient(transport)
-
-    // Open a runspace pool
-    ctx := context.Background()
-    pool, err := client.CreateRunspacePool(ctx)
-    if err != nil {
-        panic(err)
+func GetDate(ctx context.Context, transport io.ReadWriter) (xml []byte, err error) {
+    pool := runspace.New(transport, uuid.New())
+    if err = pool.Open(ctx); err != nil {
+        return nil, err
     }
-    defer pool.Close(ctx)
+    defer func() {
+        cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+        defer cancel()
+        err = errors.Join(err, pool.Close(cleanup))
+    }()
 
-    // Create and run a PowerShell pipeline
-    ps := pool.CreatePowerShell()
-    ps.AddScript("Get-Process | Select-Object -First 5 Name, Id")
-
-    output, err := ps.Invoke(ctx)
+    pl, err := pool.CreatePipelineBuilder()
     if err != nil {
-        panic(err)
+        return nil, err
     }
-
-    for _, obj := range output {
-        fmt.Printf("%+v\n", obj)
+    pl.AddCommand("Get-Date", false).SetNoInput(true)
+    if err = pl.Invoke(ctx); err != nil {
+        return nil, err
+    }
+    select {
+    case <-ctx.Done():
+        return nil, ctx.Err()
+    case <-pl.Done():
+        if err = pl.Wait(); err != nil {
+            return nil, err
+        }
+        msg, ok := <-pl.Output()
+        if !ok || len(pl.Error()) != 0 {
+            return nil, errors.New("Get-Date failed to return a clean result")
+        }
+        return msg.Data, nil
     }
 }
 ```
+
+The output is raw CLIXML. For larger commands, drain all enabled streams
+during execution so their buffers cannot fill. See
+[the executable client](cmd/psrp-client/main.go) and
+[its session helper](cmd/internal/psrpcli/session.go).
+
+### Compatibility notes
+
+- Read effective object properties with `PSObject.Get`. Extended members
+  take precedence over adapted properties. `Members` and `Properties`
+  preserve both sets independently.
+- For a wire round trip, call `decoder.SetPreserveTypes(true)` before
+  decoding. This keeps collection wrappers and reference identity and
+  decodes versions as `serialization.VersionString`. The default returns
+  native lists, string-keyed maps and version strings when possible.
+- A dictionary with non-string keys decodes as `serialization.Dictionary`.
+  A value with type information or extra members may be wrapped in a
+  `PSObject`. Inspect `Value` before asserting the underlying type.
+- Use `SetNoInput(true)` for commands with no input. A transport must
+  support signaling to stop a running pipeline remotely. Pool close waits
+  for acknowledgment where the transport supports a close exchange.
+- Configure the [host](host/README.md) before opening the pool. See the
+  [session guide](docs/session-key-implementation-guide.md) before sending
+  credentials.
 
 ## Use Cases
 
@@ -121,14 +147,12 @@ go-psrpcore/
 
 ## Architecture
 
-### Sans-IO Design
+### Execution model
 
-This library follows the [sans-IO](https://sans-io.readthedocs.io/) pattern:
-
-- **No network code** - Protocol logic is completely separate from I/O
-- **No goroutines** - Caller controls concurrency
-- **Testable** - Easy to test with mock transports
-- **Composable** - Use with any transport layer
+The codecs operate on bytes. An open pool runs a dispatcher and uses an
+ordered, bounded callback queue. For a blocking stream, provide a
+context-aware reader or an owned, closable reader. Release the underlying
+connection after shutting down the pool.
 
 ### PSRP Protocol Layers
 
@@ -165,40 +189,20 @@ See [docs/README.md](docs/README.md) for the full index.
 
 ## Logging
 
-This library supports structured logging via Go's `log/slog` package.
-
-### Environment Variables
-
- You can enable logging globally by setting the `PSRP_LOG_LEVEL` environment variable:
-
- ```bash
- export PSRP_LOG_LEVEL=info  # options: debug, info, warn, error
- ```
-
-### Custom Logger
-
- You can also inject a custom `slog.Logger` into the `RunspacePool`:
-
- ```go
- logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-     Level: slog.LevelDebug,
- }))
- 
- pool.SetSlogLogger(logger)
- ```
+Call `pool.SetSlogLogger(logger)` before opening the pool and check its
+error. `EnableDebugLogging` reads `PSRP_LOG_LEVEL`.
 
 ## Testing
 
-This library uses a **Sans-IO** design, making it easy to test without a live
-PowerShell server.
+### Functional tests
 
-### Functional Tests
-
-We provide a comprehensive functional test suite that simulates a PSRP server
-over a mock transport. This verifies the complete handshake and execution flow.
+With PowerShell 7 installed, these tests verify actual host callbacks,
+secure-value exchange and the returned command result. Set `PWSH_PATH`
+explicitly in CI so a missing executable fails the Get-Date check.
 
 ```bash
-go test -v ./runspace -run TestEndToEndFunctional
+PWSH_PATH=pwsh go test -count=1 -timeout=2m -v -run '^TestPowerShell' ./cmd/...
+bash test/consumer.sh
 ```
 
 ### Unit Tests

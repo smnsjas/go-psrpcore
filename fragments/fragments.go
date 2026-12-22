@@ -33,7 +33,7 @@
 //   - Fragments are the transport layer (network-facing)
 //   - Messages are the application layer (.NET/Windows-facing)
 //
-// Reference: MS-PSRP Section 2.2.4 - "Fragementation Protocol"
+// Reference: MS-PSRP Section 2.2.4 - "Fragmentation Protocol"
 //
 // # Usage
 //
@@ -219,21 +219,15 @@ type Fragmenter struct {
 	objectID uint64
 }
 
-// NewFragmenter creates a new Fragmenter with the given maximum fragment size.
-func NewFragmenter(maxSize int) *Fragmenter {
-	return &Fragmenter{
-		maxSize: maxSize,
-	}
-}
+// NewFragmenter sets a maximum encoded frame size, including HeaderSize.
+// Zero selects the protocol maximum. Fragment rejects impossible limits.
+func NewFragmenter(maxSize int) *Fragmenter { return NewFragmenterWithID(maxSize, 0) }
 
-// NewFragmenterWithID creates a new Fragmenter with the given maximum fragment size and starting object ID.
-// The object ID will be incremented before use (so pass startID = desiredID - 1).
-// Alternatively, we can adjust the logic. The current Fragment method does `f.objectID++` first.
-// So if we want the first message to be X, we should initialize with X-1.
-// However, to make it more intuitive, let's allow setting the current value and adjust usage or internal logic?
-// No, stick to the pattern: Fragment() increments then uses.
-// So NewFragmenterWithID(size, 2) means next Fragment() call uses 3.
+// NewFragmenterWithID starts the sequence after currentObjectID.
 func NewFragmenterWithID(maxSize int, currentObjectID uint64) *Fragmenter {
+	if maxSize == 0 {
+		maxSize = HeaderSize + MaxBlobSize
+	}
 	return &Fragmenter{
 		maxSize:  maxSize,
 		objectID: currentObjectID,
@@ -250,24 +244,21 @@ func (f *Fragmenter) SetObjectID(id uint64) {
 
 // Fragment splits data into one or more fragments.
 func (f *Fragmenter) Fragment(data []byte) ([]*Fragment, error) {
+	if f.maxSize < HeaderSize || (f.maxSize == HeaderSize && len(data) != 0) {
+		return nil, fmt.Errorf("%w: frame limit %d cannot accommodate payload", ErrInvalidFragment, f.maxSize)
+	}
 	if f.objectID == math.MaxUint64 {
 		return nil, errors.New("fragment object ID exhausted")
 	}
 	f.objectID++
 	objectID := f.objectID
 
-	maxPayload := f.maxSize - HeaderSize
-	if maxPayload <= 0 {
-		maxPayload = MaxBlobSize
+	maxPayload := min(f.maxSize-HeaderSize, MaxBlobSize)
+	numFragments := 1
+	if len(data) > 0 {
+		numFragments += (len(data) - 1) / maxPayload
 	}
 
-	maxPayload = min(maxPayload, MaxBlobSize)
-
-	// Pre-allocate slice to reduce reallocations
-	numFragments := (len(data) + maxPayload - 1) / maxPayload
-	if numFragments == 0 {
-		numFragments = 1 // At least one fragment for empty data
-	}
 	fragments := make([]*Fragment, 0, numFragments)
 	var fragmentID uint64
 
@@ -367,24 +358,12 @@ func (a *Assembler) Pending() int { return len(a.pending) }
 // Add adds a fragment and returns the assembled data when it becomes complete.
 // The caller may release or reuse the fragment buffer as soon as Add returns.
 func (a *Assembler) Add(f *Fragment) (complete bool, data []byte, err error) {
-	if f.ObjectID == 0 || f.Start != (f.FragmentID == 0) || len(f.Data) > MaxBlobSize {
+	if f == nil {
 		return false, nil, ErrInvalidFragment
 	}
 	pm := a.pending[f.ObjectID]
-	if pm != nil {
-		if _, dup := pm.fragments[f.FragmentID]; dup {
-			return false, nil, ErrDuplicateFragment
-		}
-	}
-	if a.ordered && ((!f.Start && pm == nil) || (pm != nil && f.FragmentID != uint64(len(pm.fragments)))) {
-		return false, nil, fmt.Errorf("%w: unexpected fragment %d for object %d",
-			ErrInvalidFragment, f.FragmentID, f.ObjectID)
-	}
-	if a.maxFragmentsPerMsg <= 0 || f.FragmentID >= uint64(a.maxFragmentsPerMsg) {
-		return false, nil, fmt.Errorf("too many fragments for object %d", f.ObjectID)
-	}
-	if len(f.Data) > a.maxBytes-a.pendingBytes {
-		return false, nil, fmt.Errorf("%w: pending payload exceeds %d bytes", ErrInvalidFragment, a.maxBytes)
+	if err := a.validateFragment(f, pm); err != nil {
+		return false, nil, err
 	}
 	// The common case needs no pending map entry or intermediate copy.
 	if f.Start && f.End {
@@ -400,7 +379,7 @@ func (a *Assembler) Add(f *Fragment) (complete bool, data []byte, err error) {
 		pm = &pendingMessage{fragments: make(map[uint64][]byte)}
 		a.pending[f.ObjectID] = pm
 	}
-	if (pm.total != 0 && (f.End || f.FragmentID >= pm.total)) || (f.End && f.FragmentID < pm.lastReceived) {
+	if !pm.accepts(f) {
 		return false, nil, fmt.Errorf("%w: invalid ending for object %d", ErrInvalidFragment, f.ObjectID)
 	}
 	pm.fragments[f.FragmentID] = slices.Clone(f.Data)
@@ -420,4 +399,37 @@ func (a *Assembler) Add(f *Fragment) (complete bool, data []byte, err error) {
 	delete(a.pending, f.ObjectID)
 	a.pendingBytes -= pm.bytes
 	return true, result, nil
+}
+
+// validateFragment checks sequence numbers and aggregate limits before any allocation.
+func (a *Assembler) validateFragment(f *Fragment, pm *pendingMessage) error {
+	if f.ObjectID == 0 || f.Start != (f.FragmentID == 0) || len(f.Data) > MaxBlobSize {
+		return ErrInvalidFragment
+	}
+
+	if pm != nil {
+		if _, dup := pm.fragments[f.FragmentID]; dup {
+			return ErrDuplicateFragment
+		}
+	}
+	if a.ordered && ((!f.Start && pm == nil) || (pm != nil && f.FragmentID != uint64(len(pm.fragments)))) {
+		return fmt.Errorf("%w: unexpected fragment %d for object %d",
+			ErrInvalidFragment, f.FragmentID, f.ObjectID)
+	}
+	if a.maxFragmentsPerMsg <= 0 || f.FragmentID >= uint64(a.maxFragmentsPerMsg) {
+		return fmt.Errorf("too many fragments for object %d", f.ObjectID)
+	}
+	if len(f.Data) > a.maxBytes-a.pendingBytes {
+		return fmt.Errorf("%w: pending payload exceeds %d bytes", ErrInvalidFragment, a.maxBytes)
+	}
+
+	return nil
+}
+
+// An end fragment fixes the final sequence length even on unordered transports.
+func (pm *pendingMessage) accepts(f *Fragment) bool {
+	if pm.total != 0 {
+		return !f.End && f.FragmentID < pm.total
+	}
+	return !f.End || f.FragmentID >= pm.lastReceived
 }

@@ -7,6 +7,30 @@ import (
 	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
+const (
+	mockInput      = "test input"
+	mockHostName   = "MockHost"
+	mockInstanceID = "mock-id"
+	mockErrorLine  = "error message"
+)
+
+const (
+	promptCaption = "caption"
+	promptMessage = "message"
+	promptTarget  = "target"
+	promptUser    = "username"
+	choiceYes     = "Yes"
+	choiceNo      = "No"
+	choiceAccept  = "Accept"
+	promptField   = "Field1"
+	fieldNameKey  = "Name"
+	fieldLabelKey = "Label"
+	fieldHelpKey  = "HelpMessage"
+	mandatoryKey  = "IsMandatory"
+	captionKey    = "Caption"
+	messageKey    = "Message"
+)
+
 // mockHost implements Host for testing
 type mockHost struct {
 	ui *mockHostUI
@@ -15,16 +39,16 @@ type mockHost struct {
 func newMockHost() *mockHost {
 	return &mockHost{
 		ui: &mockHostUI{
-			readLineResult: "test input",
+			readLineResult: mockInput,
 			promptResult:   make(map[string]interface{}),
 			choiceResult:   0,
 		},
 	}
 }
 
-func (h *mockHost) GetName() string             { return "MockHost" }
+func (h *mockHost) GetName() string             { return mockHostName }
 func (h *mockHost) GetVersion() Version         { return Version{Major: 1, Minor: 0} }
-func (h *mockHost) GetInstanceID() string       { return "mock-id" }
+func (h *mockHost) GetInstanceID() string       { return mockInstanceID }
 func (h *mockHost) GetCurrentCulture() string   { return DefaultCulture }
 func (h *mockHost) GetCurrentUICulture() string { return DefaultCulture }
 func (h *mockHost) UI() HostUI                  { return h.ui }
@@ -184,7 +208,7 @@ func TestCallbackHandler_HandleReadLine(t *testing.T) {
 	if response.ExceptionRaised {
 		t.Errorf("expected no exception, got: %v", response.ReturnValue)
 	}
-	if response.ReturnValue != "test input" {
+	if response.ReturnValue != mockInput {
 		t.Errorf("expected 'test input', got %v", response.ReturnValue)
 	}
 }
@@ -196,7 +220,7 @@ func TestCallbackHandler_HandleWriteErrorLine(t *testing.T) {
 	call := &RemoteHostCall{
 		CallID:           2,
 		MethodID:         MethodIDWriteErrorLine,
-		MethodParameters: []interface{}{"error message"},
+		MethodParameters: []interface{}{mockErrorLine},
 	}
 
 	response := handler.HandleCall(call)
@@ -210,19 +234,20 @@ func TestCallbackHandler_HandleWriteErrorLine(t *testing.T) {
 	if host.ui.writeErrorCallCount != 1 {
 		t.Errorf("expected 1 WriteErrorLine call, got %d", host.ui.writeErrorCallCount)
 	}
-	if host.ui.lastError != "error message" {
+	if host.ui.lastError != mockErrorLine {
 		t.Errorf("expected 'error message', got %q", host.ui.lastError)
 	}
 }
 
 func TestCallbackHandler_HandleWrite(t *testing.T) {
+	const mockOutput = "output text"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           3,
 		MethodID:         MethodIDWrite1,
-		MethodParameters: []interface{}{"output text"},
+		MethodParameters: []interface{}{mockOutput},
 	}
 
 	response := handler.HandleCall(call)
@@ -233,7 +258,7 @@ func TestCallbackHandler_HandleWrite(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 Write call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "output text" {
+	if host.ui.lastWritten != mockOutput {
 		t.Errorf("expected 'output text', got %q", host.ui.lastWritten)
 	}
 }
@@ -247,8 +272,8 @@ func TestCallbackHandler_HandlePromptForChoice(t *testing.T) {
 		CallID:   4,
 		MethodID: MethodIDPromptForChoice,
 		MethodParameters: []interface{}{
-			"caption",
-			"message",
+			promptCaption,
+			promptMessage,
 			[]ChoiceDescription{},
 			int32(0), // default choice
 		},
@@ -348,7 +373,7 @@ func TestCallbackHandler_HandleGetName(t *testing.T) {
 	if response.ExceptionRaised {
 		t.Errorf("expected no exception, got: %v", response.ReturnValue)
 	}
-	if response.ReturnValue != "MockHost" {
+	if response.ReturnValue != mockHostName {
 		t.Errorf("expected 'MockHost', got %v", response.ReturnValue)
 	}
 }
@@ -398,13 +423,14 @@ func TestCallbackHandler_HandleReadLineAsSecureString(t *testing.T) {
 }
 
 func TestCallbackHandler_HandleWrite2(t *testing.T) {
+	const mockColorOutput = "colored text"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           13,
 		MethodID:         MethodIDWrite2,
-		MethodParameters: []interface{}{int32(15), int32(0), "colored text"},
+		MethodParameters: []interface{}{int32(15), int32(0), mockColorOutput},
 	}
 
 	response := handler.HandleCall(call)
@@ -415,19 +441,20 @@ func TestCallbackHandler_HandleWrite2(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 Write call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "colored text" {
+	if host.ui.lastWritten != mockColorOutput {
 		t.Errorf("expected 'colored text', got %q", host.ui.lastWritten)
 	}
 }
 
 func TestCallbackHandler_HandleWriteLine2(t *testing.T) {
+	const mockLine = "line text"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           14,
 		MethodID:         MethodIDWriteLine2,
-		MethodParameters: []interface{}{"line text"},
+		MethodParameters: []interface{}{mockLine},
 	}
 
 	response := handler.HandleCall(call)
@@ -438,7 +465,7 @@ func TestCallbackHandler_HandleWriteLine2(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 WriteLine call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "line text" {
+	if host.ui.lastWritten != mockLine {
 		t.Errorf("expected 'line text', got %q", host.ui.lastWritten)
 	}
 }
@@ -458,7 +485,7 @@ func TestCallbackHandler_HandleGetInstanceID(t *testing.T) {
 	if response.ExceptionRaised {
 		t.Errorf("expected no exception, got: %v", response.ReturnValue)
 	}
-	if response.ReturnValue != "mock-id" {
+	if response.ReturnValue != mockInstanceID {
 		t.Errorf("expected 'mock-id', got %v", response.ReturnValue)
 	}
 }
@@ -616,13 +643,14 @@ func TestCallbackHandler_HandleWriteLine1(t *testing.T) {
 }
 
 func TestCallbackHandler_HandleWriteDebugLine(t *testing.T) {
+	const mockDebug = "debug msg"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           29,
 		MethodID:         MethodIDWriteDebugLine,
-		MethodParameters: []interface{}{"debug msg"},
+		MethodParameters: []interface{}{mockDebug},
 	}
 
 	response := handler.HandleCall(call)
@@ -633,19 +661,20 @@ func TestCallbackHandler_HandleWriteDebugLine(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 WriteDebugLine call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "debug msg" {
+	if host.ui.lastWritten != mockDebug {
 		t.Errorf("expected 'debug msg', got %q", host.ui.lastWritten)
 	}
 }
 
 func TestCallbackHandler_HandleWriteVerboseLine(t *testing.T) {
+	const mockVerbose = "verbose msg"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           30,
 		MethodID:         MethodIDWriteVerboseLine,
-		MethodParameters: []interface{}{"verbose msg"},
+		MethodParameters: []interface{}{mockVerbose},
 	}
 
 	response := handler.HandleCall(call)
@@ -656,19 +685,20 @@ func TestCallbackHandler_HandleWriteVerboseLine(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 WriteVerboseLine call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "verbose msg" {
+	if host.ui.lastWritten != mockVerbose {
 		t.Errorf("expected 'verbose msg', got %q", host.ui.lastWritten)
 	}
 }
 
 func TestCallbackHandler_HandleWriteWarningLine(t *testing.T) {
+	const mockWarning = "warning msg"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	call := &RemoteHostCall{
 		CallID:           31,
 		MethodID:         MethodIDWriteWarningLine,
-		MethodParameters: []interface{}{"warning msg"},
+		MethodParameters: []interface{}{mockWarning},
 	}
 
 	response := handler.HandleCall(call)
@@ -679,27 +709,29 @@ func TestCallbackHandler_HandleWriteWarningLine(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 WriteWarningLine call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "warning msg" {
+	if host.ui.lastWritten != mockWarning {
 		t.Errorf("expected 'warning msg', got %q", host.ui.lastWritten)
 	}
 }
 
 func TestCallbackHandler_HandleWriteProgress(t *testing.T) {
+	const itemOperation = "Item 5 of 10"
+	const processingStatus = "Processing items"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
 	// Create realistic PSObject parameter with all fields
 	progressObj := &serialization.PSObject{
-		TypeNames: []string{"System.Management.Automation.ProgressRecord"},
+		TypeNames: []string{progressTypeName},
 		Properties: map[string]interface{}{
-			"ActivityId":        int32(5),
-			"ParentActivityId":  int32(2),
-			"Activity":          "Test Progress",
-			"StatusDescription": "Processing items",
-			"CurrentOperation":  "Item 5 of 10",
-			"PercentComplete":   int32(50),
-			"SecondsRemaining":  int32(30),
-			"RecordType":        int32(0), // Processing
+			progressActivityIDKey:       int32(5),
+			progressParentActivityIDKey: int32(2),
+			progressActivityKey:         testActivity,
+			progressStatusKey:           processingStatus,
+			progressCurrentOperationKey: itemOperation,
+			progressPercentCompleteKey:  int32(50),
+			progressSecondsRemainingKey: int32(30),
+			progressRecordTypeKey:       int32(0), // Processing
 		},
 	}
 
@@ -734,13 +766,13 @@ func TestCallbackHandler_HandleWriteProgress(t *testing.T) {
 	if record.ParentActivityID != 2 {
 		t.Errorf("expected ParentActivityId=2, got %d", record.ParentActivityID)
 	}
-	if record.Activity != "Test Progress" {
+	if record.Activity != testActivity {
 		t.Errorf("expected Activity='Test Progress', got %q", record.Activity)
 	}
-	if record.StatusDescription != "Processing items" {
+	if record.StatusDescription != processingStatus {
 		t.Errorf("expected StatusDescription='Processing items', got %q", record.StatusDescription)
 	}
-	if record.CurrentOperation != "Item 5 of 10" {
+	if record.CurrentOperation != itemOperation {
 		t.Errorf("expected CurrentOperation='Item 5 of 10', got %q", record.CurrentOperation)
 	}
 	if record.PercentComplete != 50 {
@@ -786,10 +818,10 @@ func TestCallbackHandler_HandlePromptForCredential2(t *testing.T) {
 		CallID:   16,
 		MethodID: MethodIDPromptForCredential2,
 		MethodParameters: []interface{}{
-			"caption",
-			"message",
-			"username",
-			"target",
+			promptCaption,
+			promptMessage,
+			promptUser,
+			promptTarget,
 			int32(3), // CredentialTypeDefault
 			int32(0), // CredentialUIOptionNone
 		},
@@ -891,6 +923,7 @@ func TestMethodIDValues(t *testing.T) {
 // Phase 2: Medium Complexity tests
 
 func TestCallbackHandler_HandleWriteLine3(t *testing.T) {
+	const mockColorLine = "colored line text"
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
@@ -900,7 +933,7 @@ func TestCallbackHandler_HandleWriteLine3(t *testing.T) {
 		MethodParameters: []interface{}{
 			int32(15), // foreground color
 			int32(0),  // background color
-			"colored line text",
+			mockColorLine,
 		},
 	}
 
@@ -912,7 +945,7 @@ func TestCallbackHandler_HandleWriteLine3(t *testing.T) {
 	if host.ui.writeCallCount != 1 {
 		t.Errorf("expected 1 WriteLine call, got %d", host.ui.writeCallCount)
 	}
-	if host.ui.lastWritten != "colored line text" {
+	if host.ui.lastWritten != mockColorLine {
 		t.Errorf("expected 'colored line text', got %q", host.ui.lastWritten)
 	}
 }
@@ -942,10 +975,10 @@ func TestCallbackHandler_HandlePromptForCredential1(t *testing.T) {
 		CallID:   34,
 		MethodID: MethodIDPromptForCredential1,
 		MethodParameters: []interface{}{
-			"caption",
-			"message",
-			"username",
-			"target",
+			promptCaption,
+			promptMessage,
+			promptUser,
+			promptTarget,
 		},
 	}
 
@@ -964,7 +997,7 @@ func TestCallbackHandler_HandlePromptForCredential1_MissingParams(t *testing.T) 
 	call := &RemoteHostCall{
 		CallID:           35,
 		MethodID:         MethodIDPromptForCredential1,
-		MethodParameters: []interface{}{"caption", "message"}, // Missing userName, targetName
+		MethodParameters: []interface{}{promptCaption, promptMessage}, // Missing userName, targetName
 	}
 
 	response := handler.HandleCall(call)
@@ -977,8 +1010,9 @@ func TestCallbackHandler_HandlePromptForCredential1_MissingParams(t *testing.T) 
 // Phase 3: Complex Handlers tests
 
 func TestCallbackHandler_HandlePrompt(t *testing.T) {
+	const promptValue = "test value"
 	host := newMockHost()
-	host.ui.promptResult = map[string]interface{}{"Name": "test value"}
+	host.ui.promptResult = map[string]interface{}{fieldNameKey: promptValue}
 	handler := NewCallbackHandler(host)
 
 	// Test with native Go []FieldDescription
@@ -989,7 +1023,7 @@ func TestCallbackHandler_HandlePrompt(t *testing.T) {
 			"Enter Details",
 			"Please fill in the following:",
 			[]FieldDescription{
-				{Name: "Name", Label: "Your Name", IsMandatory: true},
+				{Name: fieldNameKey, Label: "Your Name", IsMandatory: true},
 			},
 		},
 	}
@@ -1003,26 +1037,26 @@ func TestCallbackHandler_HandlePrompt(t *testing.T) {
 	if !ok {
 		t.Errorf("expected map[string]interface{}, got %T", response.ReturnValue)
 	}
-	if result["Name"] != "test value" {
-		t.Errorf("expected 'test value', got %v", result["Name"])
+	if result[fieldNameKey] != promptValue {
+		t.Errorf("expected 'test value', got %v", result[fieldNameKey])
 	}
 }
 
 func TestCallbackHandler_HandlePrompt_WithPSObjects(t *testing.T) {
 	host := newMockHost()
-	host.ui.promptResult = map[string]interface{}{"Field1": "value1"}
+	host.ui.promptResult = map[string]interface{}{promptField: "value1"}
 	handler := NewCallbackHandler(host)
 
 	// Test with PSObject field descriptions (like real server sends)
 	fieldObj := &serialization.PSObject{
 		TypeNames: []string{"System.Management.Automation.Host.FieldDescription"},
 		Properties: map[string]interface{}{
-			"Name":                  "Field1",
-			"Label":                 "Field 1 Label",
+			fieldNameKey:            promptField,
+			fieldLabelKey:           "Field 1 Label",
 			"ParameterTypeName":     "String",
 			"ParameterTypeFullName": "System.String",
-			"HelpMessage":           "Enter Field 1",
-			"IsMandatory":           true,
+			fieldHelpKey:            "Enter Field 1",
+			mandatoryKey:            true,
 		},
 	}
 
@@ -1030,8 +1064,8 @@ func TestCallbackHandler_HandlePrompt_WithPSObjects(t *testing.T) {
 		CallID:   37,
 		MethodID: MethodIDPrompt,
 		MethodParameters: []interface{}{
-			"Caption",
-			"Message",
+			captionKey,
+			messageKey,
 			[]interface{}{fieldObj}, // List of PSObjects
 		},
 	}
@@ -1051,8 +1085,8 @@ func TestCallbackHandler_HandlePrompt_EmptyFieldList(t *testing.T) {
 		CallID:   38,
 		MethodID: MethodIDPrompt,
 		MethodParameters: []interface{}{
-			"Caption",
-			"Message",
+			captionKey,
+			messageKey,
 			[]interface{}{}, // Empty list
 		},
 	}
@@ -1071,7 +1105,7 @@ func TestCallbackHandler_HandlePrompt_MissingParams(t *testing.T) {
 	call := &RemoteHostCall{
 		CallID:           39,
 		MethodID:         MethodIDPrompt,
-		MethodParameters: []interface{}{"caption", "message"}, // Missing descriptions
+		MethodParameters: []interface{}{promptCaption, promptMessage}, // Missing descriptions
 	}
 
 	response := handler.HandleCall(call)
@@ -1082,12 +1116,15 @@ func TestCallbackHandler_HandlePrompt_MissingParams(t *testing.T) {
 }
 
 func TestConvertToFieldDescription_PSObject(t *testing.T) {
+	const promptHelp = "Help text"
+	const promptLabel = "Test Label"
+	const fullFieldName = "TestField"
 	obj := &serialization.PSObject{
 		Properties: map[string]interface{}{
-			"Name":        "TestField",
-			"Label":       "Test Label",
-			"HelpMessage": "Help text",
-			"IsMandatory": true,
+			fieldNameKey:  fullFieldName,
+			fieldLabelKey: promptLabel,
+			fieldHelpKey:  promptHelp,
+			mandatoryKey:  true,
 		},
 	}
 
@@ -1095,13 +1132,13 @@ func TestConvertToFieldDescription_PSObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if fd.Name != "TestField" {
+	if fd.Name != fullFieldName {
 		t.Errorf("expected Name='TestField', got %q", fd.Name)
 	}
-	if fd.Label != "Test Label" {
+	if fd.Label != promptLabel {
 		t.Errorf("expected Label='Test Label', got %q", fd.Label)
 	}
-	if fd.HelpMessage != "Help text" {
+	if fd.HelpMessage != promptHelp {
 		t.Errorf("expected HelpMessage='Help text', got %q", fd.HelpMessage)
 	}
 	if !fd.IsMandatory {
@@ -1110,10 +1147,11 @@ func TestConvertToFieldDescription_PSObject(t *testing.T) {
 }
 
 func TestConvertToFieldDescription_MissingOptionalFields(t *testing.T) {
+	const minimalFieldName = "MinimalField"
 	// Test with minimal fields (only Name)
 	obj := &serialization.PSObject{
 		Properties: map[string]interface{}{
-			"Name": "MinimalField",
+			fieldNameKey: minimalFieldName,
 		},
 	}
 
@@ -1121,7 +1159,7 @@ func TestConvertToFieldDescription_MissingOptionalFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if fd.Name != "MinimalField" {
+	if fd.Name != minimalFieldName {
 		t.Errorf("expected Name='MinimalField', got %q", fd.Name)
 	}
 	// Optional fields should be zero values
@@ -1142,7 +1180,7 @@ func TestConvertToFieldDescription_InvalidType(t *testing.T) {
 
 func TestConvertToFieldDescriptions_NativeSlice(t *testing.T) {
 	input := []FieldDescription{
-		{Name: "Field1"},
+		{Name: promptField},
 		{Name: "Field2"},
 	}
 
@@ -1165,8 +1203,8 @@ func TestConvertToFieldDescriptions_InvalidType(t *testing.T) {
 func TestConvertToChoiceDescription_PSObject(t *testing.T) {
 	obj := &serialization.PSObject{
 		Properties: map[string]interface{}{
-			"Label":       "Yes",
-			"HelpMessage": "Accept",
+			fieldLabelKey: choiceYes,
+			fieldHelpKey:  choiceAccept,
 		},
 	}
 
@@ -1174,10 +1212,10 @@ func TestConvertToChoiceDescription_PSObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cd.Label != "Yes" {
+	if cd.Label != choiceYes {
 		t.Errorf("expected Label='Yes', got %q", cd.Label)
 	}
-	if cd.HelpMessage != "Accept" {
+	if cd.HelpMessage != choiceAccept {
 		t.Errorf("expected HelpMessage='Accept', got %q", cd.HelpMessage)
 	}
 }
@@ -1185,7 +1223,7 @@ func TestConvertToChoiceDescription_PSObject(t *testing.T) {
 func TestConvertToChoiceDescription_MissingOptional(t *testing.T) {
 	obj := &serialization.PSObject{
 		Properties: map[string]interface{}{
-			"Label": "No",
+			fieldLabelKey: choiceNo,
 		},
 	}
 
@@ -1193,7 +1231,7 @@ func TestConvertToChoiceDescription_MissingOptional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cd.Label != "No" {
+	if cd.Label != choiceNo {
 		t.Errorf("expected Label='No', got %q", cd.Label)
 	}
 	if cd.HelpMessage != "" {
@@ -1201,35 +1239,13 @@ func TestConvertToChoiceDescription_MissingOptional(t *testing.T) {
 	}
 }
 
-func TestCallbackHandler_HandlePromptForChoiceMultipleSelection(_ *testing.T) {
-	host := newMockHost()
-	host.ui.choiceResult = 0 // Mock returns int, but this method needs []int handling in real UI
-	// We need to update mockHostUI to support generic prompt result or specifically multiple choice
-	// For now, let's see how HandlePromptForChoiceMultipleSelection handles the return
-	handler := NewCallbackHandler(host)
-
-	// Note: The current default MockHostUI.PromptForChoice returns int, not []int.
-	// We might expect an error if the handler tries to cast to []int or if validation fails.
-	// But let's check the implementation of handlePromptForChoiceMultipleSelection first.
-
+func TestUnsupportedMultipleSelectionReturnsException(t *testing.T) {
 	call := &RemoteHostCall{
-		CallID:   40,
-		MethodID: MethodIDPromptForChoiceMultipleSelection,
-		MethodParameters: []interface{}{
-			"Caption",
-			"Message",
-			[]ChoiceDescription{{Label: "A"}, {Label: "B"}},
-			[]int32{0}, // default choices
-		},
+		CallID: 40, MethodID: MethodIDPromptForChoiceMultipleSelection,
+		MethodParameters: []any{captionKey, messageKey, []ChoiceDescription{{Label: "A"}, {Label: "B"}}, []int32{0}},
 	}
-
-	response := handler.HandleCall(call)
-
-	// In the basic implementation within callback.go, it might call PromptForChoice (singular)
-	// or fail if not implemented. Let's inspect the ReturnValue.
-	//nolint:revive,staticcheck // empty block is intentional placeholder
-	if response.ExceptionRaised {
-		// This is acceptable if not supported, but we should verify behavior.
-		// If it succeeded, check return value.
+	response := NewCallbackHandler(newMockHost()).HandleCall(call)
+	if !response.ExceptionRaised || response.MethodID != call.MethodID || response.CallID != call.CallID {
+		t.Error("unsupported multiple choice was reported as an accepted selection")
 	}
 }

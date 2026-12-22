@@ -16,9 +16,11 @@ import (
 
 // mockTransport is a mock implementation of Transport for testing.
 type mockTransport struct {
-	mu   sync.Mutex
-	sent []*messages.Message
-	err  error
+	mu        sync.Mutex
+	sent      []*messages.Message
+	err       error
+	signaled  []uuid.UUID
+	signalErr error
 }
 
 func (m *mockTransport) SendMessage(_ context.Context, msg *messages.Message) error {
@@ -50,6 +52,13 @@ func (m *mockTransport) GetSent() []*messages.Message {
 	sent := make([]*messages.Message, len(m.sent))
 	copy(sent, m.sent)
 	return sent
+}
+
+func (m *mockTransport) SignalPipeline(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signaled = append(m.signaled, id)
+	return m.signalErr
 }
 
 func (m *mockTransport) Host() host.Host {
@@ -196,30 +205,42 @@ func TestPipeline_Completion(t *testing.T) {
 }
 
 func TestPipeline_Stop(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Call Stop
-	err := p.Stop(ctx)
-	if err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-
-	if p.State() != StateStopping {
-		t.Errorf("expected state Stopping, got %v", p.State())
-	}
-
-	// Verify SIGNAL message sent
-	sent := transport.GetSent()
-	if len(sent) != 2 { // Create + Signal
-		t.Fatalf("expected 2 messages, got %d", len(sent))
-	}
-	msg := sent[1]
-	if msg.Type != messages.MessageTypeSignal {
-		t.Errorf("expected Signal message, got %v", msg.Type)
+	signalErr := errors.New("signal write failed")
+	for _, tc := range []struct {
+		name      string
+		signalErr error
+		state     State
+	}{
+		{"confirmed", nil, StateStopped},
+		{"failed", signalErr, StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &mockTransport{signalErr: tc.signalErr}
+			p := New(transport, uuid.New(), "test")
+			if err := p.Invoke(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Stop(t.Context()); !errors.Is(err, tc.signalErr) {
+				t.Fatalf("Stop = %v, want %v", err, tc.signalErr)
+			}
+			if got := p.State(); got != tc.state {
+				t.Errorf("state = %s, want %s", got, tc.state)
+			}
+			select {
+			case <-p.Done():
+				if err := p.Wait(); !errors.Is(err, tc.signalErr) {
+					t.Errorf("Wait = %v, want %v", err, tc.signalErr)
+				}
+			default:
+				t.Fatal("Stop left the pipeline unfinished")
+			}
+			if len(transport.signaled) != 1 || transport.signaled[0] != p.ID() {
+				t.Fatalf("transport signals = %v, want [%v]", transport.signaled, p.ID())
+			}
+			if sent := transport.GetSent(); len(sent) != 1 || sent[0].Type != messages.MessageTypeCreatePipeline {
+				t.Fatalf("unexpected PSRP messages after Stop: %v", sent)
+			}
+		})
 	}
 }
 
@@ -553,7 +574,7 @@ func TestPipeline_ChannelContextCancellation(t *testing.T) {
 		msg := &messages.Message{
 			Type:       messages.MessageTypePipelineOutput,
 			PipelineID: p.ID(),
-			Data:       []byte("will be cancelled"),
+			Data:       []byte("will be canceled"),
 		}
 		errChan <- p.HandleMessage(msg)
 	}()
@@ -867,8 +888,6 @@ func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 		t.Fatalf("HandleMessage failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond)
-
 	sent := transport.GetSent()
 	if len(sent) < 2 {
 		t.Errorf("expected host response message, got %d messages", len(sent))
@@ -882,6 +901,7 @@ func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 
 // TestPipeline_SendInputBatch table-driven tests for batch input sending.
 func TestPipeline_SendInputBatch(t *testing.T) {
+	const greeting = "hello"
 	tests := []struct {
 		name         string
 		items        []interface{}
@@ -898,7 +918,7 @@ func TestPipeline_SendInputBatch(t *testing.T) {
 		},
 		{
 			name:         "single_item",
-			items:        []interface{}{"hello"},
+			items:        []interface{}{greeting},
 			wantMsgCount: 2, // CREATE_PIPELINE + 1 PIPELINE_INPUT
 		},
 		{
@@ -912,7 +932,7 @@ func TestPipeline_SendInputBatch(t *testing.T) {
 		},
 		{
 			name:         "not_running_state",
-			items:        []interface{}{"hello"},
+			items:        []interface{}{greeting},
 			skipInvoke:   true,
 			expectError:  true,
 			wantErrStr:   "not running",
@@ -920,7 +940,7 @@ func TestPipeline_SendInputBatch(t *testing.T) {
 		},
 		{
 			name:         "transport_error",
-			items:        []interface{}{"hello"},
+			items:        []interface{}{greeting},
 			transportErr: errors.New("network failure"),
 			expectError:  true,
 			wantErrStr:   "network failure",

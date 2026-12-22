@@ -38,9 +38,9 @@ func TestSerializeUnsafeConcurrency(t *testing.T) {
 				// Create a unique object for this iteration
 				expected := fmt.Sprintf("Data-%d-%d", id, j)
 				obj := &serialization.PSObject{
-					TypeNames: []string{"System.String"},
+					TypeNames: []string{stringTypeName},
 					Properties: map[string]interface{}{
-						"Value": expected,
+						valueProperty: expected,
 					},
 				}
 

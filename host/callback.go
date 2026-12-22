@@ -2,7 +2,9 @@
 package host
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/smnsjas/go-psrpcore/objects"
 	"github.com/smnsjas/go-psrpcore/serialization"
@@ -95,6 +97,7 @@ const (
 
 // Default values for host responses
 const (
+	nullInstanceID = "00000000-0000-0000-0000-000000000000"
 	// DefaultCulture is the default culture string returned when no host is configured.
 	DefaultCulture = "en-US"
 )
@@ -184,9 +187,10 @@ type RemoteHostCall struct {
 // RemoteHostResponse represents a host callback response to the server.
 // Corresponds to Microsoft.PowerShell.Remoting.Internal.RemoteHostResponse
 type RemoteHostResponse struct {
+	MethodID        MethodID    // mi - Method from request
 	CallID          int64       // ci - Must match CallID from request
-	ExceptionRaised bool        // er - True if an exception occurred
-	ReturnValue     interface{} // rv - Return value from host method, or exception if er=true
+	ExceptionRaised bool        // true for an exception (me)
+	ReturnValue     interface{} // method result (mr) or exception
 }
 
 // CallbackHandler manages host callback execution.
@@ -207,6 +211,7 @@ func NewCallbackHandler(host Host) *CallbackHandler {
 //nolint:gocyclo // Method dispatch - inherent complexity from MS-PSRP spec
 func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
 	response := &RemoteHostResponse{
+		MethodID:        call.MethodID,
 		CallID:          call.CallID,
 		ExceptionRaised: false,
 	}
@@ -309,7 +314,9 @@ func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
 
 	// Additional methods (56)
 	case MethodIDPromptForChoiceMultipleSelection:
-		response.ReturnValue, err = h.handlePromptForChoiceMultipleSelection(call)
+		// HostUI exposes only single selection. An empty success would silently
+		// accept a choice the user never made.
+		err = errors.ErrUnsupported
 
 	default:
 		err = fmt.Errorf("unsupported host method ID: %d", call.MethodID)
@@ -355,40 +362,47 @@ func convertToFieldDescriptions(param interface{}) ([]FieldDescription, error) {
 	return result, nil
 }
 
-// convertToFieldDescription converts a PSObject or map to FieldDescription.
-func convertToFieldDescription(obj interface{}) (FieldDescription, error) {
-	fd := FieldDescription{}
-
-	var props map[string]interface{}
+// PowerShell serializes the private lower-camel-case fields for prompt
+// descriptors. Also accept adapted CLR properties from programmatic callers.
+func descriptionFields(obj any) (map[string]any, error) {
 	switch v := obj.(type) {
 	case *serialization.PSObject:
-		props = v.Properties
-	case map[string]interface{}:
-		props = v
-	default:
-		return fd, fmt.Errorf("expected PSObject or map for field description, got %T", obj)
+		if v != nil {
+			return hostProperties(v), nil
+		}
+	case map[string]any:
+		return v, nil
 	}
+	return nil, fmt.Errorf("invalid prompt descriptor %T", obj)
+}
 
-	if name, ok := props["Name"].(string); ok {
-		fd.Name = name
-	}
-	if label, ok := props["Label"].(string); ok {
-		fd.Label = label
-	}
-	if paramType, ok := props["ParameterTypeName"].(string); ok {
-		fd.ParameterTypeName = paramType
-	}
-	if paramFullType, ok := props["ParameterTypeFullName"].(string); ok {
-		fd.ParameterTypeFullName = paramFullType
-	}
-	if help, ok := props["HelpMessage"].(string); ok {
-		fd.HelpMessage = help
-	}
-	if mandatory, ok := props["IsMandatory"].(bool); ok {
-		fd.IsMandatory = mandatory
-	}
+const (
+	labelProperty = "label"
+	helpProperty  = "helpMessage"
+)
 
-	return fd, nil
+func descriptorValue[T any](props map[string]any, key string) T {
+	value, present := props[key]
+	if !present {
+		value = props[strings.ToUpper(key[:1])+key[1:]]
+	}
+	result, _ := value.(T)
+	return result
+}
+
+func convertToFieldDescription(obj any) (FieldDescription, error) {
+	props, err := descriptionFields(obj)
+	if err != nil {
+		return FieldDescription{}, err
+	}
+	return FieldDescription{
+		Name:                  descriptorValue[string](props, "name"),
+		Label:                 descriptorValue[string](props, labelProperty),
+		ParameterTypeName:     descriptorValue[string](props, "parameterTypeName"),
+		ParameterTypeFullName: descriptorValue[string](props, "parameterTypeFullName"),
+		HelpMessage:           descriptorValue[string](props, helpProperty),
+		IsMandatory:           descriptorValue[bool](props, "isMandatory"),
+	}, nil
 }
 
 // convertToChoiceDescriptions converts a parameter to []ChoiceDescription.
@@ -423,28 +437,15 @@ func convertToChoiceDescriptions(param interface{}) ([]ChoiceDescription, error)
 	return result, nil
 }
 
-// convertToChoiceDescription converts a PSObject or map to ChoiceDescription.
-func convertToChoiceDescription(obj interface{}) (ChoiceDescription, error) {
-	cd := ChoiceDescription{}
-
-	var props map[string]interface{}
-	switch v := obj.(type) {
-	case *serialization.PSObject:
-		props = v.Properties
-	case map[string]interface{}:
-		props = v
-	default:
-		return cd, fmt.Errorf("expected PSObject or map for choice description, got %T", obj)
+func convertToChoiceDescription(obj any) (ChoiceDescription, error) {
+	props, err := descriptionFields(obj)
+	if err != nil {
+		return ChoiceDescription{}, err
 	}
-
-	if label, ok := props["Label"].(string); ok {
-		cd.Label = label
-	}
-	if help, ok := props["HelpMessage"].(string); ok {
-		cd.HelpMessage = help
-	}
-
-	return cd, nil
+	return ChoiceDescription{
+		Label:       descriptorValue[string](props, labelProperty),
+		HelpMessage: descriptorValue[string](props, helpProperty),
+	}, nil
 }
 
 // ========== PSHost Method Handlers (1-8) ==========
@@ -480,7 +481,7 @@ func (h *CallbackHandler) handleGetVersion(_ *RemoteHostCall) (interface{}, erro
 //nolint:unparam // check is required by interface
 func (h *CallbackHandler) handleGetInstanceID(_ *RemoteHostCall) (interface{}, error) {
 	if h.host == nil {
-		return "00000000-0000-0000-0000-000000000000", nil
+		return nullInstanceID, nil
 	}
 	return h.host.GetInstanceID(), nil
 }
@@ -932,45 +933,4 @@ func (h *CallbackHandler) handlePromptForChoice(call *RemoteHostCall) (interface
 		return defaultChoice, nil
 	}
 	return h.host.UI().PromptForChoice(caption, message, choices, defaultChoice)
-}
-
-// handlePromptForChoiceMultipleSelection processes PromptForChoiceMultipleSelection method calls.
-// Parameters: [0] string (caption), [1] string (message), [2] []ChoiceDescription, [3] []int (defaultChoices)
-// Returns: []int (selected choice indices)
-func (h *CallbackHandler) handlePromptForChoiceMultipleSelection(call *RemoteHostCall) (interface{}, error) {
-	if len(call.MethodParameters) < 4 {
-		return nil, fmt.Errorf("PromptForChoiceMultipleSelection requires 4 parameters, got %d", len(call.MethodParameters))
-	}
-
-	_, ok := call.MethodParameters[0].(string)
-	if !ok {
-		return nil, fmt.Errorf("PromptForChoiceMultipleSelection caption must be string, got %T", call.MethodParameters[0])
-	}
-
-	_, ok = call.MethodParameters[1].(string)
-	if !ok {
-		return nil, fmt.Errorf("PromptForChoiceMultipleSelection message must be string, got %T", call.MethodParameters[1])
-	}
-
-	// Convert parameter 2 to []ChoiceDescription
-	_, err := convertToChoiceDescriptions(call.MethodParameters[2])
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert choice descriptions: %w", err)
-	}
-
-	// For now, return empty array - implementing multi-select is complex
-	// and not commonly used in practice. Parameters are validated but not used.
-	if h.host == nil || h.host.UI() == nil {
-		return []int{}, nil
-	}
-
-	// Default behavior: return first choice from default choices if available
-	// A more complete implementation would support multi-select
-	if defaultChoices, ok := call.MethodParameters[3].([]interface{}); ok && len(defaultChoices) > 0 {
-		if firstChoice, ok := defaultChoices[0].(int); ok {
-			return []int{firstChoice}, nil
-		}
-	}
-
-	return []int{}, nil
 }

@@ -39,8 +39,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // PSCredential represents a PowerShell PSCredential object.
@@ -65,11 +67,15 @@ func (c *PSCredential) Clear() {
 }
 
 // SecureString represents an encrypted string for sensitive data.
-// In a real implementation, this would use DPAPI on Windows.
+// The local representation is process-specific and must never be sent as CLIXML.
 type SecureString struct {
+	mu        sync.RWMutex
 	encrypted []byte
 	key       []byte
 }
+
+// Format prevents formatting verbs (including %#v) from disclosing the local key.
+func (*SecureString) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[SecureString]") }
 
 // NewSecureString creates a SecureString from plaintext.
 // Returns an error if cryptographic operations fail.
@@ -105,8 +111,10 @@ func NewSecureString(plaintext string) (*SecureString, error) {
 // Decrypt returns the plaintext value.
 // The caller should clear the returned slice when done.
 func (s *SecureString) Decrypt() ([]byte, error) {
-	if len(s.encrypted) == 0 {
-		return nil, nil
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.key) == 0 || len(s.encrypted) == 0 {
+		return nil, errors.New("secure string is unavailable")
 	}
 
 	block, err := aes.NewCipher(s.key)
@@ -129,8 +137,9 @@ func (s *SecureString) Decrypt() ([]byte, error) {
 }
 
 // NewSecureStringFromEncrypted creates a SecureString from already encrypted bytes.
-// This is used during deserialization when an EncryptionProvider has handled the decryption
-// (or preservation) of the data.
+// It retains opaque data for EncryptedBytes only. It cannot recover a local key.
+//
+// Deprecated: Use NewSecureString or a session-aware CLIXML deserializer.
 func NewSecureStringFromEncrypted(encrypted []byte) *SecureString {
 	// Copy buffer to avoid retaining reference
 	buf := make([]byte, len(encrypted))
@@ -141,9 +150,10 @@ func NewSecureStringFromEncrypted(encrypted []byte) *SecureString {
 }
 
 // EncryptedBytes returns the raw encrypted bytes.
-// This is used during serialization to pass data to the EncryptionProvider.
+// This is not the wire representation.
 func (s *SecureString) EncryptedBytes() []byte {
-	// Return a copy to ensure safety
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	buf := make([]byte, len(s.encrypted))
 	copy(buf, s.encrypted)
 	return buf
@@ -151,12 +161,12 @@ func (s *SecureString) EncryptedBytes() []byte {
 
 // Clear securely clears the SecureString from memory.
 func (s *SecureString) Clear() {
-	for i := range s.encrypted {
-		s.encrypted[i] = 0
-	}
-	for i := range s.key {
-		s.key[i] = 0
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.encrypted)
+	clear(s.key)
+	s.key = nil
+	s.encrypted = nil
 }
 
 // ErrorRecord represents a PowerShell ErrorRecord.
@@ -314,11 +324,12 @@ type CommandParameter struct {
 
 // Command represents a single PowerShell command (cmdlet or script).
 type Command struct {
-	Name          string
-	IsScript      bool
-	UseLocalScope bool
-	MergeMyResult string // "None", "Error", "All"
-	Parameters    []CommandParameter
+	Name             string
+	IsScript         bool
+	UseLocalScope    bool
+	UseLocalScopeSet bool   // Set to request an explicit false instead of the default scope.
+	MergeMyResult    string // "None", "Error", or "All"; selected streams merge into output.
+	Parameters       []CommandParameter
 }
 
 // PowerShell represents a pipeline of commands to be executed.
@@ -328,9 +339,10 @@ type PowerShell struct {
 	IsNested bool `xml:"IsNested"`
 	// NoInput: If true, the client MUST NOT send any input (MS-PSRP 2.2.2.10)
 	NoInput                          bool      `xml:"NoInput"`
-	ApartmentState                   int       `xml:"ApartmentState"`
-	RemoteStreamOptions              int       `xml:"RemoteStreamOptions"`
+	ApartmentState                   int       `xml:"ApartmentState"`      // STA=0, MTA=1, Unknown=2.
+	RemoteStreamOptions              int       `xml:"RemoteStreamOptions"` // Bit mask; 0 disables all invocation info.
 	AddToHistory                     bool      `xml:"AddToHistory"`
+	History                          *string   `xml:"History"` // Optional history text; nil uses PowerShell's default.
 	HostInfo                         *HostInfo `xml:"HostInfo"`
 	RedirectShellErrorOutputToOutput bool      `xml:"RedirectShellErrorOutputToOutput"`
 }
@@ -339,8 +351,8 @@ type PowerShell struct {
 func NewPowerShell() *PowerShell {
 	return &PowerShell{
 		Commands:            make([]Command, 0),
-		ApartmentState:      0,     // Unknown
-		RemoteStreamOptions: 0,     // None
+		ApartmentState:      2,     // Unknown
+		RemoteStreamOptions: 15,    // Include invocation info in all supported streams.
 		AddToHistory:        false, // Default
 		HostInfo: &HostInfo{
 			HostDefaultData: &HostDefaultData{Data: make(map[string]interface{})},

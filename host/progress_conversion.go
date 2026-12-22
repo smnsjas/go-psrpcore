@@ -14,7 +14,7 @@ func convertToProgressRecord(obj interface{}) (*objects.ProgressRecord, error) {
 
 	switch v := obj.(type) {
 	case *serialization.PSObject:
-		props = v.Properties
+		props = hostProperties(v)
 	case map[string]interface{}:
 		props = v
 	default:
@@ -64,12 +64,16 @@ func convertToProgressRecord(obj interface{}) (*objects.ProgressRecord, error) {
 		record.SecondsRemaining = -1
 	}
 
-	// Extract RecordType (optional, default Processing)
-	if recordType, ok := props["RecordType"].(int32); ok {
-		record.RecordType = objects.ProgressRecordType(recordType)
-	} else {
-		record.RecordType = objects.ProgressRecordTypeProcessing
+	// Remoting uses Type with an enum wrapper. Adapted progress records use RecordType.
+	kind, exists := props["Type"]
+	if !exists {
+		kind = props["RecordType"]
 	}
-
+	if enum, ok := kind.(*serialization.PSObject); ok && enum != nil {
+		kind = enum.Value
+	}
+	if recordType, ok := kind.(int32); ok {
+		record.RecordType = objects.ProgressRecordType(recordType)
+	}
 	return record, nil
 }

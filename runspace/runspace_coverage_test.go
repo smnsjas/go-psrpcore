@@ -19,7 +19,9 @@ func TestSetLogger(t *testing.T) {
 	logger := log.New(&buf, "TEST: ", 0)
 
 	// when
-	pool.SetLogger(logger)
+	if err := pool.SetLogger(logger); err != nil {
+		t.Fatal(err)
+	}
 	// pool.EnableDebugLogging() // Don't call this, it overwrites our logger!
 	pool.logf("test log message")
 
@@ -41,21 +43,11 @@ func TestSetMessageID(t *testing.T) {
 	// when
 	pool.SetMessageID(100)
 
-	// then - verify by sending a message and checking its ID
-	// Use a dummy message type that won't cause state transition issues
-	msg := &messages.Message{
-		Destination: messages.DestinationServer,
-		Type:        messages.MessageTypeGetCommandMetadata,
-		Data:        []byte{},
+	if got := pool.CurrentMessageID(); got != 100 {
+		t.Errorf("current message ID = %d, want 100", got)
 	}
-	_ = msg // use msg
-
-	// manually inject into fragmenter to check object ID would follow
-	// Note: We can't easily inspect private state without reflection or observing side effects.
-	// However, calling the method covers the code path.
 }
 
-// TestGetActivePipelineIDs covers the empty list case
 func TestGetActivePipelineIDs(t *testing.T) {
 	transport := newMockTransport()
 	pool := New(transport, uuid.New())

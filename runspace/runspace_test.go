@@ -14,7 +14,15 @@ import (
 	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/pipeline"
-	"github.com/smnsjas/go-psrpcore/serialization"
+)
+
+const (
+	closedStateName      = "Closed"
+	brokenStateName      = "Broken"
+	protocolVersion23    = "2.3"
+	protocolVersion22    = "2.2"
+	emptyDataCase        = "empty data"
+	incompatibleProtocol = "incompatible protocol version"
 )
 
 // mockTransport is a mock transport for testing.
@@ -126,8 +134,8 @@ func TestStateString(t *testing.T) {
 		{StateOpening, "Opening"},
 		{StateOpened, "Opened"},
 		{StateClosing, "Closing"},
-		{StateClosed, "Closed"},
-		{StateBroken, "Broken"},
+		{StateClosed, closedStateName},
+		{StateBroken, brokenStateName},
 		{State(99), "Unknown(99)"},
 	}
 
@@ -347,8 +355,8 @@ func TestOpenFromInvalidState(t *testing.T) {
 		state         State
 		expectedError error
 	}{
-		{"Closed", StateClosed, ErrClosed},
-		{"Broken", StateBroken, ErrBroken},
+		{closedStateName, StateClosed, ErrClosed},
+		{brokenStateName, StateBroken, ErrBroken},
 	}
 
 	for _, tt := range tests {
@@ -415,42 +423,17 @@ func TestCloseIdempotent(t *testing.T) {
 	}
 }
 
-func TestSetBroken(t *testing.T) {
-	transport := newMockTransport()
-	pool := New(transport, uuid.New())
-
-	// Can transition to Broken from any state
-	states := []State{StateBeforeOpen, StateOpening, StateOpened, StateClosing, StateClosed}
-
-	for _, state := range states {
-		pool.mu.Lock()
-		pool.state = state
-		pool.mu.Unlock()
-
-		pool.setBroken()
-
-		if pool.State() != StateBroken {
-			t.Errorf("expected state Broken after setBroken from %v, got %v", state, pool.State())
-		}
-
-		// Reset for next test
-		pool.mu.Lock()
-		pool.state = StateBeforeOpen
-		pool.mu.Unlock()
-	}
-}
-
 func TestContextCancellation(t *testing.T) {
 	transport := newMockTransport()
 	pool := New(transport, uuid.New())
 
-	// Create a context that's already cancelled
+	// Create a context that's already canceled
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	err := pool.Open(ctx)
 	if err == nil {
-		t.Error("expected error from cancelled context")
+		t.Error("expected error from canceled context")
 	}
 
 	// Pool should be in Broken state after failed open
@@ -478,29 +461,6 @@ func TestDispatchLoopTransportError(t *testing.T) {
 	poolID := uuid.New()
 	pool := New(transport, poolID)
 
-	// Helper to send messages from "server" side
-	sendServerMessage := func(msg *messages.Message) error {
-		encoded, err := msg.Encode()
-		if err != nil {
-			return err
-		}
-		fragmenter := fragments.NewFragmenter(DefaultMaxFragmentSize)
-		frags, err := fragmenter.Fragment(encoded)
-		if err != nil {
-			return err
-		}
-		for _, frag := range frags {
-			fragData, err := frag.Encode()
-			if err != nil {
-				return err
-			}
-			if _, err := serverWriter.Write(fragData); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	// Start a goroutine to handle the handshake
 	go func() {
 		// Read and discard SESSION_CAPABILITY from client
@@ -524,7 +484,7 @@ func TestDispatchLoopTransportError(t *testing.T) {
 			RunspaceID:  poolID,
 			Data:        capabilityData,
 		}
-		_ = sendServerMessage(capMsg)
+		_ = sendPeerMessages(serverWriter, capMsg)
 
 		// Read and discard INIT_RUNSPACEPOOL from client
 		_, _ = io.ReadFull(serverReader, header)
@@ -542,7 +502,7 @@ func TestDispatchLoopTransportError(t *testing.T) {
 			RunspaceID:  poolID,
 			Data:        stateData,
 		}
-		_ = sendServerMessage(stateMsg)
+		_ = sendPeerMessages(serverWriter, stateMsg)
 	}()
 
 	// Open pool
@@ -563,7 +523,6 @@ func TestDispatchLoopTransportError(t *testing.T) {
 		t.Fatalf("CreatePipeline failed: %v", err)
 	}
 
-	// Verify pipeline exists in the map
 	// Verify pipeline exists in the map
 	if _, ok := pool.pipelines.Load(pl.ID()); !ok {
 		t.Fatal("Pipeline not found in pool's pipeline map")
@@ -658,9 +617,9 @@ func TestHostCallbackDuringOpen(t *testing.T) {
 		MethodID:         host.MethodIDWriteErrorLine,
 		MethodParameters: []interface{}{"test error"},
 	}
-	hostCallData, err := host.EncodeRemoteHostCall(hostCall)
-	if err != nil {
-		t.Fatalf("failed to encode host call: %v", err)
+	hostCallData, encodeErr := host.EncodeRemoteHostCall(hostCall)
+	if encodeErr != nil {
+		t.Fatalf("failed to encode host call: %v", encodeErr)
 	}
 	hostCallMsg := &messages.Message{
 		Destination: messages.DestinationClient,
@@ -702,35 +661,22 @@ func TestHostCallbackDuringOpen(t *testing.T) {
 		t.Errorf("expected state Opened, got %v", pool.State())
 	}
 
-	// Verify host callback response was sent
-	// Should have: SESSION_CAPABILITY, INIT_RUNSPACEPOOL, RUNSPACEPOOL_HOST_RESPONSE
-	msg1, err := transport.readMessage()
-	if err != nil {
-		t.Fatalf("failed to read first message: %v", err)
-	}
-	if msg1.Type != messages.MessageTypeSessionCapability {
-		t.Errorf("expected SESSION_CAPABILITY, got %v", msg1.Type)
-	}
-
-	msg2, err := transport.readMessage()
-	if err != nil {
-		t.Fatalf("failed to read second message: %v", err)
-	}
-	if msg2.Type != messages.MessageTypeInitRunspacePool {
-		t.Errorf("expected INIT_RUNSPACEPOOL, got %v", msg2.Type)
-	}
-
-	// Verify RUNSPACEPOOL_HOST_RESPONSE was sent
-	msg3, err := transport.readMessage()
-	if err != nil {
-		t.Fatalf("failed to read third message: %v", err)
-	}
-	if msg3.Type != messages.MessageTypeRunspaceHostResponse {
-		t.Errorf("expected RUNSPACEPOOL_HOST_RESPONSE, got %v", msg3.Type)
+	var hostResponse []byte
+	for _, want := range []messages.MessageType{
+		messages.MessageTypeSessionCapability, messages.MessageTypeInitRunspacePool, messages.MessageTypeRunspaceHostResponse,
+	} {
+		msg, err := transport.readMessage()
+		if err != nil {
+			t.Fatalf("failed to read message of type %v: %v", want, err)
+		}
+		if msg.Type != want {
+			t.Errorf("received message type %v, want %v", msg.Type, want)
+		}
+		hostResponse = msg.Data
 	}
 
 	// Decode and verify the response
-	response, err := host.DecodeRemoteHostResponse(msg3.Data)
+	response, err := host.DecodeRemoteHostResponse(hostResponse)
 	if err != nil {
 		t.Fatalf("failed to decode host response: %v", err)
 	}
@@ -762,7 +708,7 @@ func TestParseCapabilityData(t *testing.T) {
   </Obj>
 </Objs>`),
 			expected: &capabilityData{
-				ProtocolVersion:      "2.3",
+				ProtocolVersion:      protocolVersion23,
 				PSVersion:            "5.1.0.0",
 				SerializationVersion: "1.1.0.1",
 			},
@@ -779,12 +725,12 @@ func TestParseCapabilityData(t *testing.T) {
   </Obj>
 </Objs>`),
 			expected: &capabilityData{
-				ProtocolVersion: "2.2",
+				ProtocolVersion: protocolVersion22,
 			},
 			wantErr: false,
 		},
 		{
-			name:    "empty data",
+			name:    emptyDataCase,
 			data:    []byte(`<?xml version="1.0" encoding="utf-8"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"></Objs>`),
 			wantErr: true,
 		},
@@ -867,7 +813,7 @@ func TestParseRunspacePoolState(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "empty data",
+			name:    emptyDataCase,
 			data:    []byte(`<?xml version="1.0" encoding="utf-8"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"></Objs>`),
 			wantErr: true,
 		},
@@ -913,12 +859,12 @@ func TestReceiveSessionCapability_VersionValidation(t *testing.T) {
 	}{
 		{
 			name:        "compatible version 2.3",
-			protocolVer: "2.3",
+			protocolVer: protocolVersion23,
 			wantErr:     false,
 		},
 		{
 			name:        "compatible version 2.2",
-			protocolVer: "2.2",
+			protocolVer: protocolVersion22,
 			wantErr:     false,
 		},
 		{
@@ -930,13 +876,13 @@ func TestReceiveSessionCapability_VersionValidation(t *testing.T) {
 			name:          "incompatible version 1.0",
 			protocolVer:   "1.0",
 			wantErr:       true,
-			expectedError: "incompatible protocol version",
+			expectedError: incompatibleProtocol,
 		},
 		{
 			name:          "incompatible version 3.0",
 			protocolVer:   "3.0",
 			wantErr:       true,
-			expectedError: "incompatible protocol version",
+			expectedError: incompatibleProtocol,
 		},
 		{
 			name:          "no version provided",
@@ -1012,88 +958,6 @@ func TestReceiveSessionCapability_VersionValidation(t *testing.T) {
 	}
 }
 
-// --- Merged from metadata_test.go ---
-
-// simpleMockTransport is a simple mock that enables testing of GetCommandMetadata
-type simpleMockTransport struct {
-	sentData []byte
-}
-
-func (m *simpleMockTransport) Write(p []byte) (n int, err error) {
-	m.sentData = append(m.sentData, p...)
-	return len(p), nil
-}
-
-func (m *simpleMockTransport) Read(_ []byte) (n int, err error) {
-	return 0, nil
-}
-
-func TestGetCommandMetadata(t *testing.T) {
-	transport := &simpleMockTransport{}
-
-	pool := New(transport, uuid.New())
-	pool.state = StateOpened
-
-	meta := &serialization.PSObject{
-		Properties: map[string]interface{}{
-			"Name":        "Get-Process",
-			"CommandType": int32(8), // Cmdlet
-			"Parameters": map[string]interface{}{
-				"Id": &serialization.PSObject{
-					Properties: map[string]interface{}{
-						"ParameterType": "System.Int32",
-					},
-				},
-			},
-		},
-	}
-
-	serializer := serialization.NewSerializer()
-	replyData, _ := serializer.Serialize(meta)
-
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-
-		// Note: Per MS-PSRP spec (section 3.1.4.5), GET_COMMAND_METADATA responses
-		// come via PIPELINE_OUTPUT messages containing CommandMetadata objects.
-		// This test simulates the channel-based response mechanism used by the
-		// current implementation. A full implementation would use a pipeline
-		// to receive PIPELINE_OUTPUT messages.
-		replyMsg := &messages.Message{
-			Type: messages.MessageTypePipelineOutput,
-			Data: replyData,
-		}
-		pool.metadataCh <- replyMsg
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	results, err := pool.GetCommandMetadata(ctx, []string{"Get-Process"})
-	if err != nil {
-		t.Fatalf("GetCommandMetadata failed: %v", err)
-	}
-
-	if len(results) != 1 {
-		t.Fatalf("Expected 1 result, got %d", len(results))
-	}
-
-	cmd := results[0]
-	if cmd.Name != "Get-Process" {
-		t.Errorf("Expected Name 'Get-Process', got '%s'", cmd.Name)
-	}
-	if cmd.CommandType != 8 {
-		t.Errorf("Expected CommandType 8, got %d", cmd.CommandType)
-	}
-
-	param, ok := cmd.Parameters["Id"]
-	if !ok {
-		t.Error("Expected parameter 'Id' not found")
-	}
-	if param.Type != "System.Int32" {
-		t.Errorf("Expected Id type 'System.Int32', got '%s'", param.Type)
-	}
-}
-
 // --- Merged from memory_verification_test.go ---
 
 // blockingMockReadWriter is a mock that blocks on Read to simulate idle connection
@@ -1152,7 +1016,7 @@ func TestRunspacePool_ContextLifecycle(t *testing.T) {
 	case <-pool.ctx.Done():
 		// Success
 	case <-time.After(1 * time.Second):
-		t.Error("Pool context was not cancelled after Close()")
+		t.Error("Pool context was not canceled after Close()")
 	}
 }
 
@@ -1216,9 +1080,11 @@ func TestCreatePipelineBuilder(t *testing.T) {
 func TestEnableDebugLogging(t *testing.T) {
 	pool := New(&blockingMockReadWriter{}, uuid.New())
 
-	// Should not panic
 	pool.EnableDebugLogging()
+	if pool.slogLogger == nil {
+		t.Fatal("debug logging did not configure a structured logger")
+	}
 
-	// Verify logging works by calling logf
+	// Exercise logging with the installed logger.
 	pool.logf("test message")
 }

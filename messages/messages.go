@@ -136,7 +136,8 @@ const (
 const (
 	// Create pipeline - MS-PSRP 2.2.3.2
 	MessageTypeCreatePipeline MessageType = 0x00021006
-	// Signal pipeline (stop/interrupt) - MS-PSRP 2.2.3.13
+	// MessageTypeSignal is a legacy, unassigned message type.
+	// Deprecated: stop operations use a transport signal rather than a PSRP message.
 	MessageTypeSignal MessageType = 0x00041001
 	// Pipeline input data - MS-PSRP 2.2.3.3
 	MessageTypePipelineInput MessageType = 0x00041002
@@ -382,13 +383,19 @@ func NewPipelineOutput(runspaceID, pipelineID uuid.UUID, data []byte) *Message {
 	}
 }
 
-// NewGetCommandMetadata creates a GET_COMMAND_METADATA message.
+// NewGetCommandMetadata creates a GET_COMMAND_METADATA message for a new pipeline.
+// The returned message's PipelineID identifies the command and its replies.
 func NewGetCommandMetadata(runspaceID uuid.UUID, data []byte) *Message {
+	return NewCommandMetadataRequest(runspaceID, uuid.New(), data)
+}
+
+// NewCommandMetadataRequest creates a GET_COMMAND_METADATA message for pipelineID.
+func NewCommandMetadataRequest(runspaceID, pipelineID uuid.UUID, data []byte) *Message {
 	return &Message{
 		Destination: DestinationServer,
 		Type:        MessageTypeGetCommandMetadata,
 		RunspaceID:  runspaceID,
-		PipelineID:  uuid.Nil,
+		PipelineID:  pipelineID,
 		Data:        data,
 	}
 }

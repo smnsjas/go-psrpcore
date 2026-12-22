@@ -52,6 +52,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -59,6 +60,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/objects"
@@ -80,14 +82,28 @@ const (
 
 // Common CLIXML type names
 const (
-	typeNameHashtable = "System.Collections.Hashtable"
+	typeNameHashtable      = "System.Collections.Hashtable"
+	typeNameObject         = "System.Object"
+	typeNameProgressRecord = "System.Management.Automation.ProgressRecord"
 )
 
 // CLIXML element and attribute names
 const (
-	elemLST   = "LST"   // List/Array element
-	elemDCT   = "DCT"   // Dictionary element
-	attrRefID = "RefId" // Reference ID attribute
+	elemLST         = "LST" // List/Array element
+	elemDCT         = "DCT" // Dictionary element
+	elemEnumerable  = "IE"
+	elemQueue       = "QUE"
+	elemStack       = "STK"
+	elemMemberSet   = "MS"
+	elemProperties  = "Props"
+	elemUInt32      = "U32"
+	elemUInt64      = "U64"
+	elemVersion     = "Version"
+	elemScriptBlock = "SBK"
+	elemURI         = "URI"
+	elemXMLDocument = "XD"
+	elemTypeNameRef = "TNRef"
+	attrRefID       = "RefId" // Reference ID attribute
 )
 
 // safeInt32 safely converts an int to int32, capping at bounds to prevent overflow.
@@ -113,14 +129,31 @@ var (
 // PSObject represents a PowerShell object with type information and properties.
 type PSObject struct {
 	TypeNames         []string
-	Properties        map[string]interface{}
+	Properties        map[string]interface{} // Adapted properties (Props)
 	Members           map[string]interface{} // Extended properties (MS)
-	OrderedMemberKeys []string               // If set, serialize members in this order
-	// ToString optionally provides a string representation
-	ToString string
-	// Value holds the inner wrapped value for PSObjects that wrap primitives (e.g. DateTime)
-	Value interface{}
+	OrderedMemberKeys []string               // Optional member serialization order
+	ToString          string
+	Value             interface{} // Wrapped primitive, object, or collection
+
+	encodeErr     error
+	collectionTag string
+	hasValue      bool // The wire object can explicitly wrap Nil.
 }
+
+// Get looks up an extended or adapted property. Extended properties take precedence.
+func (o *PSObject) Get(name string) (any, bool) {
+	if o == nil {
+		return nil, false
+	}
+	if value, ok := o.Members[name]; ok {
+		return value, true
+	}
+	value, ok := o.Properties[name]
+	return value, ok
+}
+
+// MemberSet is a named group of extended properties within a PSObject's Members.
+type MemberSet map[string]any
 
 // TypedList represents a list with specific TypeNames (for List<PSObject> etc.)
 type TypedList struct {
@@ -144,55 +177,63 @@ type EncryptionProvider interface {
 // It prioritizes the ToString field, then the Value (if present),
 // and finally attempts to extract Exception messages if it looks like an ErrorRecord.
 func (o *PSObject) String() string {
-	if o == nil {
-		return "<nil>"
+	var seen map[*PSObject]bool
+	for o != nil {
+		if o.ToString != "" {
+			return o.ToString
+		}
+		if o.Value == nil || o.collectionTag != "" {
+			return o.propertyString()
+		}
+		nested, wrapped := o.Value.(*PSObject)
+		if !wrapped {
+			return fmt.Sprint(o.Value)
+		}
+		if seen[o] {
+			return o.propertyString()
+		}
+		if seen == nil {
+			seen = make(map[*PSObject]bool)
+		}
+		seen[o] = true
+		o = nested
 	}
-	if o.ToString != "" {
-		return o.ToString
-	}
-	if o.Value != nil {
-		return fmt.Sprintf("%v", o.Value)
-	}
+	return "<nil>"
+}
 
-	// Try to extract Exception message for ErrorRecords
-	// ErrorRecords often have Exception property with Message
-	if exc, ok := o.Properties["Exception"]; ok {
-		if excObj, ok := exc.(*PSObject); ok {
-			if msg, ok := excObj.Properties["Message"]; ok {
-				return fmt.Sprintf("%v", msg)
+func (o *PSObject) propertyString() string {
+	if msg, ok := o.exceptionMessage(); ok {
+		return msg
+	}
+	if value, found := o.Get("ExceptionAsErrorRecord"); found {
+		if record, ok := value.(*PSObject); ok && record != nil {
+			if msg, hasMessage := record.exceptionMessage(); hasMessage {
+				return msg
+			}
+			if record.ToString != "" {
+				return record.ToString
 			}
 		}
 	}
-	// Fallback check for ExceptionAsErrorRecord
-	if exc, ok := o.Properties["ExceptionAsErrorRecord"]; ok {
-		if excObj, ok := exc.(*PSObject); ok {
-			// Often has "Exception" property inside
-			if innerExc, ok := excObj.Properties["Exception"]; ok {
-				if innerExcObj, ok := innerExc.(*PSObject); ok {
-					if msg, ok := innerExcObj.Properties["Message"]; ok {
-						return fmt.Sprintf("%v", msg)
-					}
-				}
-			}
-			// Or just ToString of the exception object
-			if excObj.ToString != "" {
-				return excObj.ToString
-			}
-		}
-	}
-
-	// Fallback to TypeNames
 	if len(o.TypeNames) > 0 {
 		return o.TypeNames[0]
 	}
 	return "PSObject"
 }
 
+func (o *PSObject) exceptionMessage() (string, bool) {
+	value, _ := o.Get("Exception")
+	exception, _ := value.(*PSObject)
+	message, _ := exception.Get("Message")
+	text, ok := message.(string)
+	return text, ok
+}
+
 // Serializer encodes Go values to CLIXML.
 type Serializer struct {
 	buf        bytes.Buffer
-	enc        *xml.Encoder
 	refCounter int
+	depth      int
 	objRefs    map[*PSObject]int // Track PSObject pointer references to avoid cycles (O(1) lookup)
 	tnRefs     map[string]int    // Track type name references
 	encryptor  EncryptionProvider
@@ -201,14 +242,10 @@ type Serializer struct {
 // pool for serializers
 var serializerPool = sync.Pool{
 	New: func() interface{} {
-		s := &Serializer{
+		return &Serializer{
 			objRefs: make(map[*PSObject]int, 64),
 			tnRefs:  make(map[string]int),
 		}
-		s.enc = xml.NewEncoder(&s.buf)
-		// No indentation for performance in production, but preserving behavior for now or making it optional
-		// s.enc.Indent("", "  ")
-		return s
 	},
 }
 
@@ -216,8 +253,8 @@ var serializerPool = sync.Pool{
 var deserializerPool = sync.Pool{
 	New: func() interface{} {
 		return &Deserializer{
-			objRefs: make(map[int]interface{}),
-			tnRefs:  make(map[int][]string),
+			objRefs: make(map[string]objectReference),
+			tnRefs:  make(map[string][]string),
 		}
 	},
 }
@@ -227,16 +264,6 @@ var keySlicePool = sync.Pool{
 	New: func() interface{} {
 		s := make([]string, 0, 16)
 		return &s
-	},
-}
-
-// pool for PSObject to reduce allocations during deserialization
-var psObjectPool = sync.Pool{
-	New: func() interface{} {
-		return &PSObject{
-			Properties: make(map[string]interface{}, 8),
-			TypeNames:  make([]string, 0, 4),
-		}
 	},
 }
 
@@ -251,8 +278,6 @@ func NewSerializerWithEncryption(encryptor EncryptionProvider) *Serializer {
 	s := serializerPool.Get().(*Serializer)
 	s.Reset()
 	s.encryptor = encryptor
-	// NOTE: Do NOT use s.enc.Indent() - PowerShell's OutOfProcess parser
-	// rejects XML with whitespace-only text nodes.
 	return s
 }
 
@@ -262,22 +287,17 @@ func (s *Serializer) Close() {
 		return
 	}
 	s.Reset()
+	s.encryptor = nil
 	serializerPool.Put(s)
 }
 
-// Reset clears the Serializer state for reuse.
+// Reset clears document state while preserving the encryption provider.
 func (s *Serializer) Reset() {
 	s.buf.Reset()
 	s.refCounter = 0
-	// Clear objRefs map
-	for k := range s.objRefs {
-		delete(s.objRefs, k)
-	}
-	// Clear tnRefs map
-	for k := range s.tnRefs {
-		delete(s.tnRefs, k)
-	}
-	s.encryptor = nil
+	s.depth = 0
+	clear(s.objRefs)
+	clear(s.tnRefs)
 }
 
 // findObjRef searches for an existing object reference
@@ -301,7 +321,7 @@ func (s *Serializer) addObjRef(v interface{}, refID int) {
 
 // Serialize converts a Go value to CLIXML bytes.
 func (s *Serializer) Serialize(v interface{}) ([]byte, error) {
-	s.buf.Reset()
+	s.Reset()
 
 	// Omit XML header for PSRP payloads as they are usually fragments or wrapped
 	// s.buf.WriteString(xml.Header)
@@ -329,7 +349,7 @@ func (s *Serializer) Serialize(v interface{}) ([]byte, error) {
 // This is intended for zero-allocation scenarios where the data is immediately consumed
 // (e.g., written to a network socket or copied to another buffer).
 func (s *Serializer) SerializeUnsafe(v interface{}) ([]byte, error) {
-	s.buf.Reset()
+	s.Reset()
 
 	// Write root Objs element
 	s.buf.WriteString(`<Objs Version="` + CLIXMLVersion + `" xmlns="` + CLIXMLNamespace + `">`)
@@ -347,7 +367,7 @@ func (s *Serializer) SerializeUnsafe(v interface{}) ([]byte, error) {
 // This is used for PSRP message payloads which expect raw serialized objects.
 // Per MS-PSRP, message data contains serialized objects directly, not wrapped in <Objs>.
 func (s *Serializer) SerializeRaw(v interface{}) ([]byte, error) {
-	s.buf.Reset()
+	s.Reset()
 
 	if err := s.serializeValue(v); err != nil {
 		return nil, fmt.Errorf("serialize value: %w", err)
@@ -361,7 +381,7 @@ func (s *Serializer) SerializeRaw(v interface{}) ([]byte, error) {
 // WARNING: The returned slice is valid ONLY until the next call to Serialize/Reset/Close
 // on this Serializer. The caller must NOT retain the slice or modify it.
 func (s *Serializer) SerializeRawUnsafe(v interface{}) ([]byte, error) {
-	s.buf.Reset()
+	s.Reset()
 
 	if err := s.serializeValue(v); err != nil {
 		return nil, fmt.Errorf("serialize value: %w", err)
@@ -373,7 +393,7 @@ func (s *Serializer) SerializeRawUnsafe(v interface{}) ([]byte, error) {
 // SerializeMultipleRaw serializes multiple values WITHOUT the <Objs> wrapper.
 // This is used for PSRP messages that contain multiple sequential objects.
 func (s *Serializer) SerializeMultipleRaw(values ...interface{}) ([]byte, error) {
-	s.buf.Reset()
+	s.Reset()
 
 	for _, v := range values {
 		if err := s.serializeValue(v); err != nil {
@@ -385,7 +405,7 @@ func (s *Serializer) SerializeMultipleRaw(values ...interface{}) ([]byte, error)
 }
 
 func (s *Serializer) serializeValue(v interface{}) error {
-	return s.serializeValueWithName(v, "")
+	return s.serializeValueWithName(v, nil)
 }
 
 // serializeValueWithName handles serialization dispatch for all supported types.
@@ -393,15 +413,22 @@ func (s *Serializer) serializeValue(v interface{}) error {
 // be meaningfully reduced without sacrificing clarity.
 //
 //nolint:gocyclo // Type switch for value serialization - inherent complexity
-func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
-	if v == nil {
-		if name != "" {
-			s.buf.WriteString(fmt.Sprintf("<Nil N=\"%s\"/>", name))
-		} else {
-			s.buf.WriteString("<Nil/>")
-		}
+func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
+	if name != nil && !utf8.ValidString(*name) {
+		return fmt.Errorf("%w: property name is not valid UTF-8", ErrInvalidCLIXML)
+	}
+	rv := reflect.ValueOf(v)
+	if v == nil || rv.Kind() == reflect.Pointer && rv.IsNil() {
+		s.buf.WriteString("<Nil")
+		s.writeNameAttr(name)
+		s.buf.WriteString("/>")
 		return nil
 	}
+	if s.depth >= DefaultMaxRecursionDepth {
+		return fmt.Errorf("%w: depth %d", ErrMaxRecursionDepth, s.depth)
+	}
+	s.depth++
+	defer func() { s.depth-- }()
 
 	// Check for reference (only for PSObject pointers)
 	switch v.(type) {
@@ -420,25 +447,83 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 		return s.serializeStringFast(val, name)
 
 	case int:
-		return s.serializeInt32Fast(safeInt32(val), name)
+		if val >= math.MinInt32 && val <= math.MaxInt32 {
+			return s.writePrimitive("I32", name, strconv.Itoa(val))
+		}
+		return s.writePrimitive("I64", name, strconv.Itoa(val))
+
+	case int8:
+		return s.writePrimitive("SB", name, strconv.FormatInt(int64(val), 10))
+
+	case int16:
+		return s.writePrimitive("I16", name, strconv.FormatInt(int64(val), 10))
 
 	case int32:
-		return s.serializeInt32Fast(val, name)
+		return s.writePrimitive("I32", name, strconv.FormatInt(int64(val), 10))
 
 	case int64:
-		return s.serializeInt64Fast(val, name)
+		return s.writePrimitive("I64", name, strconv.FormatInt(val, 10))
+
+	case uint:
+		tag := elemUInt32
+		if uint64(val) > math.MaxUint32 {
+			tag = elemUInt64
+		}
+		return s.writePrimitive(tag, name, strconv.FormatUint(uint64(val), 10))
+
+	case uint8:
+		return s.writePrimitive("By", name, strconv.FormatUint(uint64(val), 10))
+
+	case uint16:
+		return s.writePrimitive("U16", name, strconv.FormatUint(uint64(val), 10))
+
+	case uint32:
+		return s.writePrimitive(elemUInt32, name, strconv.FormatUint(uint64(val), 10))
+
+	case uint64:
+		return s.writePrimitive(elemUInt64, name, strconv.FormatUint(val, 10))
+
+	case Char:
+		return s.writePrimitive("C", name, strconv.FormatUint(uint64(val), 10))
+
+	case Decimal:
+		if err := validateDecimal(string(val)); err != nil {
+			return err
+		}
+		return s.writePrimitive("D", name, string(val))
+
+	case TimeSpan:
+		return s.writePrimitive("TS", name, val.String())
+
+	case time.Duration:
+		if val%timeSpanTick != 0 {
+			return fmt.Errorf("TimeSpan cannot represent sub-tick duration %v", val)
+		}
+		return s.writePrimitive("TS", name, TimeSpan(val/timeSpanTick).String())
+
+	case URI:
+		return s.writeStringElement(elemURI, name, string(val))
+
+	case XMLDocument:
+		return s.writeStringElement(elemXMLDocument, name, string(val))
 
 	case bool:
 		return s.serializeBoolFast(val, name)
 
+	case float32:
+		return s.writePrimitive("Sg", name, formatFloat(float64(val), 32))
+
 	case float64:
-		return s.serializeFloat64Fast(val, name)
+		return s.writePrimitive("Db", name, formatFloat(val, 64))
 
 	case []byte:
 		return s.serializeByteArrayFast(val, name)
 
 	case time.Time:
-		return s.serializeTimeFast(val, name)
+		return s.serializeDateTime(val, name, false)
+
+	case UnspecifiedDateTime:
+		return s.serializeDateTime(val.Time, name, true)
 
 	case uuid.UUID:
 		return s.serializeUUIDFast(val, name)
@@ -458,6 +543,12 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 	case map[interface{}]interface{}:
 		return s.serializeGenericMap(val, name)
 
+	case Dictionary:
+		return s.serializeDictionary(val, name)
+
+	case MemberSet:
+		return s.serializeProperties(elemMemberSet, name, val, nil)
+
 	case objects.ErrorRecord:
 		return s.serializePSObject(ErrorRecordToPSObject(&val), name)
 
@@ -473,8 +564,14 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 	case *objects.SecureString:
 		return s.serializeSecureStringFast(val, name)
 
+	case *objects.PSCredential:
+		return s.serializeCredential(val, name)
+
+	case objects.ScriptBlock:
+		return s.writeStringElement(elemScriptBlock, name, val.Text)
+
 	case *objects.ScriptBlock:
-		return s.serializeScriptBlockFast(val, name)
+		return s.writeStringElement(elemScriptBlock, name, val.Text)
 
 	case *objects.PowerShell:
 		return s.serializePSObject(PowerShellToPSObject(val), name)
@@ -484,6 +581,9 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 
 	case *objects.CommandParameter:
 		return s.serializePSObject(CommandParameterToPSObject(val), name)
+
+	case VersionString:
+		return s.writeStringElement(elemVersion, name, string(val))
 
 	case objects.Version:
 		return s.serializeVersionFast(val, name)
@@ -496,10 +596,9 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 
 	default:
 		// Handle generic slices/arrays
-		rVal := reflect.ValueOf(v)
-		switch rVal.Kind() {
+		switch rv.Kind() {
 		case reflect.Slice, reflect.Array:
-			return s.serializeArray(rVal, name)
+			return s.serializeArray(rv, name)
 		}
 
 		return fmt.Errorf("%w: %T", ErrUnsupportedType, v)
@@ -508,42 +607,102 @@ func (s *Serializer) serializeValueWithName(v interface{}, name string) error {
 
 // Helper methods for Fast Paths
 
-func (s *Serializer) writeObjRef(refID int, name string) {
-	if name != "" {
-		s.buf.WriteString(`<Ref N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`" RefId="`)
-		s.buf.WriteString(strconv.Itoa(refID))
-		s.buf.WriteString(`"/>`)
-	} else {
-		s.buf.WriteString(`<Ref RefId="`)
-		s.buf.WriteString(strconv.Itoa(refID))
-		s.buf.WriteString(`"/>`)
+// writeNameAttr writes an optional CLIXML property name as an XML attribute.
+func (s *Serializer) writeNameAttr(name *string) {
+	if name != nil {
+		s.buf.WriteString(` N="`)
+		s.writeText(*name)
+		s.buf.WriteByte('"')
 	}
 }
 
-func (s *Serializer) serializeStringFast(val string, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<S N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
+// bytes.Buffer writes cannot fail.
+func (s *Serializer) writeText(text string) {
+	encoded := encodeCLIXMLString(text)
+	if needsXMLEscape(encoded) {
+		_ = xml.EscapeText(&s.buf, []byte(encoded))
 	} else {
-		s.buf.WriteString("<S>")
-	}
-	// Encode control chars and escape-escape _x patterns as CLIXML _xHHHH_ sequences.
-	// This must happen before XML escaping since _xHHHH_ sequences are plain ASCII text.
-	encoded := encodeCLIXMLString(val)
-	// Fast path: if string has no special XML chars, write directly (no allocation)
-	if !needsXMLEscape(encoded) {
 		s.buf.WriteString(encoded)
-	} else {
-		// Slow path: escape XML-special characters (<, >, &, ', ")
-		if err := xml.EscapeText(&s.buf, []byte(encoded)); err != nil {
-			return fmt.Errorf("escape string: %w", err)
-		}
 	}
-	s.buf.WriteString("</S>")
+}
+
+func (s *Serializer) startObject(refID int, name *string) {
+	s.buf.WriteString("<Obj")
+	s.writeNameAttr(name)
+	s.buf.WriteString(` RefId="`)
+	s.buf.WriteString(strconv.Itoa(refID))
+	s.buf.WriteString(`">`)
+}
+
+func (s *Serializer) writeTypeNames(typeNames []string) {
+	if len(typeNames) == 0 {
+		return
+	}
+	// CLIXML encoding escapes embedded NULs, making the separator unambiguous.
+	var key strings.Builder
+	for _, name := range typeNames {
+		key.WriteString(encodeCLIXMLString(name))
+		key.WriteByte(0)
+	}
+	if ref, exists := s.tnRefs[key.String()]; exists {
+		s.buf.WriteString(`<TNRef RefId="`)
+		s.buf.WriteString(strconv.Itoa(ref))
+		s.buf.WriteString(`"/>`)
+		return
+	}
+	ref := len(s.tnRefs)
+	s.tnRefs[key.String()] = ref
+	s.buf.WriteString(`<TN RefId="`)
+	s.buf.WriteString(strconv.Itoa(ref))
+	s.buf.WriteString(`">`)
+	for _, name := range typeNames {
+		s.startElement("T", nil)
+		s.writeText(name)
+		s.endElement("T")
+	}
+	s.endElement("TN")
+}
+
+func (s *Serializer) startElement(tag string, name *string) {
+	s.buf.WriteByte('<')
+	s.buf.WriteString(tag)
+	s.writeNameAttr(name)
+	s.buf.WriteByte('>')
+}
+
+func (s *Serializer) endElement(tag string) {
+	s.buf.WriteString("</")
+	s.buf.WriteString(tag)
+	s.buf.WriteByte('>')
+}
+
+func (s *Serializer) writePrimitive(tag string, name *string, content string) error {
+	s.startElement(tag, name)
+	s.buf.WriteString(content)
+	s.endElement(tag)
 	return nil
+}
+
+func (s *Serializer) writeStringElement(tag string, name *string, content string) error {
+	if !utf8.ValidString(content) {
+		return fmt.Errorf("%w: <%s> text is not valid UTF-8", ErrInvalidCLIXML, tag)
+	}
+	s.startElement(tag, name)
+	s.writeText(content)
+	s.endElement(tag)
+	return nil
+}
+
+func (s *Serializer) writeObjRef(refID int, name *string) {
+	s.buf.WriteString("<Ref")
+	s.writeNameAttr(name)
+	s.buf.WriteString(` RefId="`)
+	s.buf.WriteString(strconv.Itoa(refID))
+	s.buf.WriteString(`"/>`)
+}
+
+func (s *Serializer) serializeStringFast(val string, name *string) error {
+	return s.writeStringElement("S", name, val)
 }
 
 // needsXMLEscape returns true if the string contains characters that need XML escaping.
@@ -557,192 +716,38 @@ func needsXMLEscape(s string) bool {
 	return false
 }
 
-func (s *Serializer) serializeInt32Fast(val int32, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<I32 N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<I32>")
-	}
-	s.buf.WriteString(strconv.FormatInt(int64(val), 10))
-	s.buf.WriteString("</I32>")
-	return nil
+func (s *Serializer) serializeBoolFast(val bool, name *string) error {
+	return s.writePrimitive("B", name, strconv.FormatBool(val))
 }
 
-func (s *Serializer) serializeInt64Fast(val int64, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<I64 N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<I64>")
-	}
-	s.buf.WriteString(strconv.FormatInt(val, 10))
-	s.buf.WriteString("</I64>")
-	return nil
-}
-
-func (s *Serializer) serializeBoolFast(val bool, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<B N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<B>")
-	}
-	if val {
-		s.buf.WriteString("true")
-	} else {
-		s.buf.WriteString("false")
-	}
-	s.buf.WriteString("</B>")
-	return nil
-}
-
-func (s *Serializer) serializeFloat64Fast(val float64, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<Db N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<Db>")
-	}
-	s.buf.WriteString(strconv.FormatFloat(val, 'f', -1, 64))
-	s.buf.WriteString("</Db>")
-	return nil
-}
-
-func (s *Serializer) serializeByteArrayFast(val []byte, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<BA N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<BA>")
-	}
-	// Use streaming encoder to avoid allocating a large string for base64
+func (s *Serializer) serializeByteArrayFast(val []byte, name *string) error {
+	s.startElement("BA", name)
 	encoder := base64.NewEncoder(base64.StdEncoding, &s.buf)
-	encoder.Write(val)
-	encoder.Close()
-	s.buf.WriteString("</BA>")
+	if _, err := encoder.Write(val); err != nil {
+		return fmt.Errorf("encode byte array: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return fmt.Errorf("close byte array encoding: %w", err)
+	}
+	s.endElement("BA")
 	return nil
 }
 
-func (s *Serializer) serializeTimeFast(val time.Time, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<DT N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<DT>")
-	}
-	s.buf.WriteString(val.Format(time.RFC3339Nano))
-	s.buf.WriteString("</DT>")
-	return nil
+func (s *Serializer) serializeUUIDFast(val uuid.UUID, name *string) error {
+	return s.writePrimitive("G", name, val.String())
 }
 
-func (s *Serializer) serializeUUIDFast(val uuid.UUID, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<G N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<G>")
-	}
-	s.buf.WriteString(val.String())
-	s.buf.WriteString("</G>")
-	return nil
+func (s *Serializer) serializeVersionFast(val objects.Version, name *string) error {
+	return s.writePrimitive(elemVersion, name, val.String())
 }
 
-func (s *Serializer) serializeVersionFast(val objects.Version, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<Version N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<Version>")
-	}
-	s.buf.WriteString(val.String())
-	s.buf.WriteString("</Version>")
-	return nil
-}
-
-func (s *Serializer) serializeSecureStringFast(val *objects.SecureString, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<SS N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<SS>")
-	}
-	var data []byte
-	if s.encryptor != nil {
-		var err error
-		data, err = s.encryptor.Encrypt(val.EncryptedBytes())
-		if err != nil {
-			return fmt.Errorf("encrypt secure string: %w", err)
-		}
-	} else {
-		data = val.EncryptedBytes()
-	}
-	s.buf.WriteString(base64.StdEncoding.EncodeToString(data))
-	s.buf.WriteString("</SS>")
-	return nil
-}
-
-func (s *Serializer) serializeScriptBlockFast(val *objects.ScriptBlock, name string) error {
-	if name != "" {
-		s.buf.WriteString(`<SB N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString("<SB>")
-	}
-	if err := xml.EscapeText(&s.buf, []byte(encodeCLIXMLString(val.Text))); err != nil {
-		return fmt.Errorf("escape script block: %w", err)
-	}
-	s.buf.WriteString("</SB>")
-	return nil
-}
-
-func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name string) error {
+func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name *string) error {
 	refID := s.refCounter
 	s.refCounter++
 
-	if name != "" {
-		s.buf.WriteString(`<Obj N="`)
-		s.buf.WriteString(name)
-		s.buf.WriteString(`" RefId="`)
-		s.buf.WriteString(strconv.Itoa(refID))
-		s.buf.WriteString(`">`)
-	} else {
-		s.buf.WriteString(`<Obj RefId="`)
-		s.buf.WriteString(strconv.Itoa(refID))
-		s.buf.WriteString(`">`)
-	}
+	s.startObject(refID, name)
 
-	// Build tnKey using buffer to avoid heap allocation from string concatenation
-	var tnKeyBuilder strings.Builder
-	tnKeyBuilder.Grow(len(val.Type) + 46) // |System.Enum|System.ValueType|System.Object = 46 chars
-	tnKeyBuilder.WriteString(val.Type)
-	tnKeyBuilder.WriteString("|System.Enum|System.ValueType|System.Object")
-	tnKey := tnKeyBuilder.String()
-
-	if tnRefID, exists := s.tnRefs[tnKey]; exists {
-		s.buf.WriteString(`<TNRef RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`"/>`)
-	} else {
-		tnRefID := len(s.tnRefs)
-		s.tnRefs[tnKey] = tnRefID
-
-		s.buf.WriteString(`<TN RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`"><T>`)
-		s.buf.WriteString(val.Type)
-		s.buf.WriteString("</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN>")
-	}
+	s.writeTypeNames([]string{val.Type, "System.Enum", "System.ValueType", typeNameObject})
 
 	s.buf.WriteString("<ToString>")
 	encoded := encodeCLIXMLString(val.ToString)
@@ -760,49 +765,20 @@ func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name string) error {
 }
 
 // serializeArray serializes a slice or array as a LST element
-func (s *Serializer) serializeArray(v reflect.Value, name string) error {
+func (s *Serializer) serializeArray(v reflect.Value, name *string) error {
 	// Allocate RefID (arrays are reference types)
 	refID := s.refCounter
 	s.refCounter++
 
-	nameAttr := ""
-	if name != "" {
-		nameAttr = fmt.Sprintf(" N=\"%s\"", name)
-	}
+	s.startObject(refID, name)
 
-	s.buf.WriteString("<Obj")
-	s.buf.WriteString(nameAttr)
-	s.buf.WriteString(` RefId="`)
-	s.buf.WriteString(strconv.Itoa(refID))
-	s.buf.WriteString(`">`)
-
-	// TypeNames for Array
-	typeNames := []string{"System.Object[]", "System.Array", "System.Object"}
-	tnKey := strings.Join(typeNames, "|")
-
-	if tnRefID, exists := s.tnRefs[tnKey]; exists {
-		s.buf.WriteString(`<TNRef RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`"/>`)
-	} else {
-		tnRefID := len(s.tnRefs)
-		s.tnRefs[tnKey] = tnRefID
-		s.buf.WriteString(`<TN RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`">`)
-		for _, tn := range typeNames {
-			s.buf.WriteString("<T>")
-			s.buf.WriteString(tn)
-			s.buf.WriteString("</T>")
-		}
-		s.buf.WriteString("</TN>")
-	}
+	s.writeTypeNames([]string{"System.Object[]", "System.Array", typeNameObject})
 
 	s.buf.WriteString("<LST>")
 
 	for i := 0; i < v.Len(); i++ {
 		val := v.Index(i).Interface()
-		if err := s.serializeValueWithName(val, ""); err != nil {
+		if err := s.serializeValueWithName(val, nil); err != nil {
 			return fmt.Errorf("serialize array element %d: %w", i, err)
 		}
 	}
@@ -813,50 +789,18 @@ func (s *Serializer) serializeArray(v reflect.Value, name string) error {
 }
 
 // serializeTypedList serializes a TypedList with custom TypeNames
-func (s *Serializer) serializeTypedList(list *TypedList, name string) error {
+func (s *Serializer) serializeTypedList(list *TypedList, name *string) error {
 	// Allocate RefID
 	refID := s.refCounter
 	s.refCounter++
 
-	nameAttr := ""
-	if name != "" {
-		nameAttr = fmt.Sprintf(" N=\"%s\"", name)
-	}
+	s.startObject(refID, name)
 
-	s.buf.WriteString("<Obj")
-	s.buf.WriteString(nameAttr)
-	s.buf.WriteString(` RefId="`)
-	s.buf.WriteString(strconv.Itoa(refID))
-	s.buf.WriteString(`">`)
-
-	// Write TypeNames using the custom TypeNames from the struct
-	if len(list.TypeNames) > 0 {
-		tnKey := strings.Join(list.TypeNames, "|")
-
-		if tnRefID, exists := s.tnRefs[tnKey]; exists {
-			s.buf.WriteString(`<TNRef RefId="`)
-			s.buf.WriteString(strconv.Itoa(tnRefID))
-			s.buf.WriteString(`"/>`)
-		} else {
-			// Allocate new TN RefID
-			tnRefID := len(s.tnRefs)
-			s.tnRefs[tnKey] = tnRefID
-
-			s.buf.WriteString(`<TN RefId="`)
-			s.buf.WriteString(strconv.Itoa(tnRefID))
-			s.buf.WriteString(`">`)
-			for _, tn := range list.TypeNames {
-				s.buf.WriteString("<T>")
-				s.buf.WriteString(tn)
-				s.buf.WriteString("</T>")
-			}
-			s.buf.WriteString("</TN>")
-		}
-	}
+	s.writeTypeNames(list.TypeNames)
 
 	s.buf.WriteString("<LST>")
 	for i, item := range list.Items {
-		if err := s.serializeValueWithName(item, ""); err != nil {
+		if err := s.serializeValueWithName(item, nil); err != nil {
 			return fmt.Errorf("serialize typed list element %d: %w", i, err)
 		}
 	}
@@ -897,28 +841,8 @@ func ErrorRecordToPSObject(err *objects.ErrorRecord) *PSObject {
 		props["FullyQualifiedErrorId"] = err.FullyQualifiedErrorID
 	}
 
-	// InvocationInfo
 	if err.InvocationInfo != nil {
-		invProps := make(map[string]interface{})
-		if err.InvocationInfo.MyCommand != "" {
-			invProps["MyCommand"] = err.InvocationInfo.MyCommand
-		}
-		if err.InvocationInfo.ScriptLineNumber > 0 {
-			if err.InvocationInfo.ScriptLineNumber > math.MaxInt32 {
-				// Cap at MaxInt32 if somehow larger
-				invProps["ScriptLineNumber"] = int32(math.MaxInt32)
-			} else {
-				// #nosec G115 -- bounds checked via if/else cap
-				invProps["ScriptLineNumber"] = int32(err.InvocationInfo.ScriptLineNumber)
-			}
-		}
-		if err.InvocationInfo.ScriptName != "" {
-			invProps["ScriptName"] = err.InvocationInfo.ScriptName
-		}
-		props["InvocationInfo"] = &PSObject{
-			TypeNames:  []string{"System.Management.Automation.InvocationInfo"},
-			Properties: invProps,
-		}
+		props["InvocationInfo"] = invocationInfoToPSObject(err.InvocationInfo)
 	}
 
 	// CategoryInfo
@@ -940,9 +864,26 @@ func ErrorRecordToPSObject(err *objects.ErrorRecord) *PSObject {
 	}
 
 	return &PSObject{
-		TypeNames:  []string{"System.Management.Automation.ErrorRecord", "System.Object"},
+		TypeNames:  []string{"System.Management.Automation.ErrorRecord", typeNameObject},
 		Properties: props,
 		ToString:   err.Exception.Message,
+	}
+}
+
+func invocationInfoToPSObject(info *objects.InvocationInfo) *PSObject {
+	props := make(map[string]any)
+	if info.MyCommand != "" {
+		props["MyCommand"] = info.MyCommand
+	}
+	if info.ScriptLineNumber > 0 {
+		props["ScriptLineNumber"] = safeInt32(info.ScriptLineNumber)
+	}
+	if info.ScriptName != "" {
+		props["ScriptName"] = info.ScriptName
+	}
+	return &PSObject{
+		TypeNames:  []string{"System.Management.Automation.InvocationInfo"},
+		Properties: props,
 	}
 }
 
@@ -954,290 +895,117 @@ func ProgressRecordToPSObject(record *objects.ProgressRecord) *PSObject {
 	props["ParentActivityId"] = safeInt32(record.ParentActivityID)
 	props["Activity"] = record.Activity
 	props["StatusDescription"] = record.StatusDescription
-	props["CurrentOperation"] = record.CurrentOperation
+	props[progressCurrentOperation] = record.CurrentOperation
 	props["PercentComplete"] = safeInt32(record.PercentComplete)
 	props["SecondsRemaining"] = safeInt32(record.SecondsRemaining)
 	props["RecordType"] = safeInt32(int(record.RecordType))
 
 	return &PSObject{
 		TypeNames: []string{
-			"System.Management.Automation.ProgressRecord",
-			"System.Object",
+			typeNameProgressRecord,
+			typeNameObject,
 		},
 		Properties: props,
 	}
 }
 
-// serializeGenericMap serializes a generic map as a PowerShell Hashtable (DCT)
-func (s *Serializer) serializeGenericMap(m map[interface{}]interface{}, name string) error {
-	// Allocate RefID for this object
-	refID := s.refCounter
-	s.refCounter++
-	s.addObjRef(m, refID)
-
-	nameAttr := ""
-	if name != "" {
-		nameAttr = fmt.Sprintf(" N=\"%s\"", name)
-	}
-
-	s.buf.WriteString("<Obj")
-	s.buf.WriteString(nameAttr)
-	s.buf.WriteString(` RefId="`)
-	s.buf.WriteString(strconv.Itoa(refID))
-	s.buf.WriteString(`">`)
-
-	// TypeNames for Hashtable
-	typeNames := []string{typeNameHashtable, "System.Object"}
-	tnKey := strings.Join(typeNames, "|")
-
-	if tnRefID, exists := s.tnRefs[tnKey]; exists {
-		s.buf.WriteString(`<TNRef RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`"/>`)
-	} else {
-		tnRefID := len(s.tnRefs)
-		s.tnRefs[tnKey] = tnRefID
-		s.buf.WriteString(`<TN RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`">`)
-		for _, tn := range typeNames {
-			s.buf.WriteString("<T>")
-			s.buf.WriteString(tn)
-			s.buf.WriteString("</T>")
-		}
-		s.buf.WriteString("</TN>")
-	}
-
-	s.buf.WriteString("<DCT>")
-
-	// Extract and sort keys for deterministic output
-	type kvPair struct {
-		key   interface{}
-		value interface{}
-	}
-	pairs := make([]kvPair, 0, len(m))
-	for k, v := range m {
-		pairs = append(pairs, kvPair{key: k, value: v})
-	}
-	// Sort by string representation of keys
-	sort.Slice(pairs, func(i, j int) bool {
-		return fmt.Sprintf("%v", pairs[i].key) < fmt.Sprintf("%v", pairs[j].key)
-	})
-
-	for _, kv := range pairs {
-		s.buf.WriteString("<En>")
-		// Key (Name is empty string because it's a dictionary entry key, not a property)
-		if err := s.serializeValueWithName(kv.key, "Key"); err != nil {
-			return fmt.Errorf("serialize map key: %w", err)
-		}
-		// Value
-		if err := s.serializeValueWithName(kv.value, "Value"); err != nil {
-			return fmt.Errorf("serialize map value: %w", err)
-		}
-		s.buf.WriteString("</En>")
-	}
-
-	s.buf.WriteString("</DCT>")
-	s.buf.WriteString("</Obj>")
-	return nil
-}
-
 // serializePSObject serializes a PSObject with TypeNames and Properties
-func (s *Serializer) serializePSObject(obj *PSObject, name string) error {
+func (s *Serializer) serializePSObject(obj *PSObject, name *string) error {
+	if obj.encodeErr != nil {
+		return obj.encodeErr
+	}
 	// Allocate RefID for this object
 	refID := s.refCounter
 	s.refCounter++
 	s.addObjRef(obj, refID)
 
-	nameAttr := ""
-	if name != "" {
-		nameAttr = fmt.Sprintf(" N=\"%s\"", name)
-	}
+	s.startObject(refID, name)
 
-	s.buf.WriteString("<Obj")
-	s.buf.WriteString(nameAttr)
-	s.buf.WriteString(` RefId="`)
-	s.buf.WriteString(strconv.Itoa(refID))
-	s.buf.WriteString(`">`)
+	s.writeTypeNames(obj.TypeNames)
 
-	// Serialize TypeNames
-	if len(obj.TypeNames) > 0 {
-		tnKey := strings.Join(obj.TypeNames, "|")
-		if tnRefID, exists := s.tnRefs[tnKey]; exists {
-			// Reference existing TypeNames
-			s.buf.WriteString(`<TNRef RefId="`)
-			s.buf.WriteString(strconv.Itoa(tnRefID))
-			s.buf.WriteString(`"/>`)
-		} else {
-			// New TypeNames
-			tnRefID := len(s.tnRefs)
-			s.tnRefs[tnKey] = tnRefID
-			s.buf.WriteString(`<TN RefId="`)
-			s.buf.WriteString(strconv.Itoa(tnRefID))
-			s.buf.WriteString(`">`)
-			for _, tn := range obj.TypeNames {
-				s.buf.WriteString("<T>")
-				if err := xml.EscapeText(&s.buf, []byte(tn)); err != nil {
-					return fmt.Errorf("escape type name: %w", err)
-				}
-				s.buf.WriteString("</T>")
-			}
-			s.buf.WriteString("</TN>")
-		}
-	}
-
-	// Serialize ToString if present
 	if obj.ToString != "" {
-		s.buf.WriteString("<ToString>")
-		if err := xml.EscapeText(&s.buf, []byte(encodeCLIXMLString(obj.ToString))); err != nil {
-			return fmt.Errorf("escape tostring: %w", err)
+		if err := s.writeStringElement("ToString", nil, obj.ToString); err != nil {
+			return err
 		}
-		s.buf.WriteString("</ToString>")
 	}
 
-	// Serialize Members (MS)
-	if len(obj.Members) > 0 {
-		s.buf.WriteString("<MS>")
-		// Use OrderedMemberKeys if present, otherwise sort alphabetically
-		var keys []string
-		var keysPtr *[]string
-		usePool := false
-		if len(obj.OrderedMemberKeys) > 0 {
-			keys = obj.OrderedMemberKeys
-		} else {
-			keysPtr = keySlicePool.Get().(*[]string)
-			keys = *keysPtr
-			keys = keys[:0]
-			usePool = true
-			for k := range obj.Members {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
+	// Write the optional wrapped value or collection before the properties.
+	if obj.collectionTag != "" {
+		if err := s.serializeCollection(obj.collectionTag, obj.Value); err != nil {
+			return err
 		}
-		for _, propName := range keys {
-			propValue := obj.Members[propName]
-			if err := s.serializeValueWithName(propValue, propName); err != nil {
-				if usePool {
-					*keysPtr = keys
-					keySlicePool.Put(keysPtr)
-				}
-				return fmt.Errorf("serialize member %s: %w", propName, err)
-			}
+	} else if obj.hasValue || obj.Value != nil {
+		if err := s.serializeValue(obj.Value); err != nil {
+			return fmt.Errorf("serialize wrapped value: %w", err)
 		}
-		if usePool {
-			*keysPtr = keys
-			keySlicePool.Put(keysPtr)
-		}
-		s.buf.WriteString("</MS>")
 	}
 
-	// Serialize Properties
 	if len(obj.Properties) > 0 {
-		s.buf.WriteString("<Props>")
-		// Sort keys for deterministic output
-		keysPtr := keySlicePool.Get().(*[]string)
-		keys := *keysPtr
-		keys = keys[:0]
-		for k := range obj.Properties {
-			keys = append(keys, k)
+		if err := s.serializeProperties(elemProperties, nil, obj.Properties, nil); err != nil {
+			return err
 		}
-		sort.Strings(keys)
-		for _, propName := range keys {
-			propValue := obj.Properties[propName]
-			if err := s.serializeValueWithName(propValue, propName); err != nil {
-				*keysPtr = keys
-				keySlicePool.Put(keysPtr)
-				return fmt.Errorf("serialize property %s: %w", propName, err)
-			}
-		}
-		*keysPtr = keys
-		keySlicePool.Put(keysPtr)
-		s.buf.WriteString("</Props>")
 	}
-
-	s.buf.WriteString("</Obj>")
+	if len(obj.Members) > 0 {
+		if err := s.serializeProperties(elemMemberSet, nil, obj.Members, obj.OrderedMemberKeys); err != nil {
+			return err
+		}
+	}
+	s.endElement("Obj")
 	return nil
 }
 
-// serializeHashtable serializes a map as a PowerShell Hashtable (DCT)
-func (s *Serializer) serializeHashtable(m map[string]interface{}, name string) error {
-	// Allocate RefID for this hashtable
-	refID := s.refCounter
-	s.refCounter++
-	// Don't track map references since maps aren't hashable in Go
-
-	nameAttr := ""
-	if name != "" {
-		nameAttr = fmt.Sprintf(" N=\"%s\"", name)
-	}
-
-	s.buf.WriteString("<Obj")
-	s.buf.WriteString(nameAttr)
-	s.buf.WriteString(` RefId="`)
-	s.buf.WriteString(strconv.Itoa(refID))
-	s.buf.WriteString(`">`)
-
-	// TypeNames for Hashtable
-	tnKey := typeNameHashtable
-	if tnRefID, exists := s.tnRefs[tnKey]; exists {
-		s.buf.WriteString(`<TNRef RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`"/>`)
-	} else {
-		tnRefID := len(s.tnRefs)
-		s.tnRefs[tnKey] = tnRefID
-		s.buf.WriteString(`<TN RefId="`)
-		s.buf.WriteString(strconv.Itoa(tnRefID))
-		s.buf.WriteString(`">`)
-		s.buf.WriteString("<T>System.Collections.Hashtable</T>")
-		s.buf.WriteString("<T>System.Object</T>")
-		s.buf.WriteString("</TN>")
-	}
-
-	// Serialize dictionary entries with sorted keys for deterministic output
-	s.buf.WriteString("<DCT>")
-
-	keysPtr := keySlicePool.Get().(*[]string)
-	keys := *keysPtr
-	keys = keys[:0]
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	for _, k := range keys {
-		v := m[k]
-		s.buf.WriteString("<En>")
-		s.buf.WriteString("<S N=\"Key\">")
-		if err := xml.EscapeText(&s.buf, []byte(k)); err != nil {
-			*keysPtr = keys
-			keySlicePool.Put(keysPtr)
-			return fmt.Errorf("escape dict key: %w", err)
+func (s *Serializer) serializeProperties(tag string, name *string, props map[string]any, order []string) error {
+	s.startElement(tag, name)
+	seen := make(map[string]bool, len(order))
+	for _, key := range order {
+		val, exists := props[key]
+		if !exists || seen[key] {
+			continue
 		}
-		s.buf.WriteString("</S>")
-		if err := s.serializeValueWithName(v, "Value"); err != nil {
-			*keysPtr = keys
-			keySlicePool.Put(keysPtr)
-			return fmt.Errorf("serialize dict value for key %s: %w", k, err)
+		if err := s.serializeProperty(key, val); err != nil {
+			return err
 		}
-		s.buf.WriteString("</En>")
+		seen[key] = true
 	}
-	*keysPtr = keys
-	keySlicePool.Put(keysPtr)
-	s.buf.WriteString("</DCT>")
-
-	s.buf.WriteString("</Obj>")
+	keys := keySlicePool.Get().(*[]string)
+	for key := range props {
+		if !seen[key] {
+			*keys = append(*keys, key)
+		}
+	}
+	defer releaseKeys(keys)
+	sort.Strings(*keys)
+	for _, key := range *keys {
+		if err := s.serializeProperty(key, props[key]); err != nil {
+			return err
+		}
+	}
+	s.endElement(tag)
 	return nil
+}
+
+func (s *Serializer) serializeProperty(name string, val any) error {
+	if err := s.serializeValueWithName(val, &name); err != nil {
+		return fmt.Errorf("serialize property %q: %w", name, err)
+	}
+	return nil
+}
+
+func releaseKeys(keys *[]string) {
+	clear(*keys)
+	*keys = (*keys)[:0]
+	keySlicePool.Put(keys)
 }
 
 // Deserializer decodes CLIXML to Go values.
 type Deserializer struct {
-	dec       *xml.Decoder
-	objRefs   map[int]interface{} // Track deserialized objects by RefId
-	tnRefs    map[int][]string    // Track TypeNames by RefId
-	depth     int                 // Current recursion depth
-	maxDepth  int                 // Maximum allowed recursion depth
-	decryptor EncryptionProvider
+	dec           *xml.Decoder
+	objRefs       map[string]objectReference // Track deserialized objects by RefId
+	tnRefs        map[string][]string        // Track TypeNames by RefId
+	depth         int                        // Current recursion depth
+	maxDepth      int                        // Maximum allowed recursion depth
+	decryptor     EncryptionProvider
+	preserveTypes bool
 }
 
 const (
@@ -1275,104 +1043,100 @@ func (d *Deserializer) Close() {
 		return
 	}
 	d.Reset()
+	d.maxDepth = 0
+	d.decryptor = nil
+	d.preserveTypes = false
 	deserializerPool.Put(d)
 }
 
-// Reset clears the Deserializer state.
-func (d *Deserializer) Reset() {
-	d.dec = nil
-	// Clear map
-	for k := range d.objRefs {
-		delete(d.objRefs, k)
-	}
-	// Clear map
-	for k := range d.tnRefs {
-		delete(d.tnRefs, k)
-	}
-	d.depth = 0
-	d.maxDepth = 0
-	d.decryptor = nil
+// SetPreserveTypes controls decoding of Version values and wrapped collections.
+// When enabled, Version values decode as VersionString and collection wrappers
+// remain PSObjects, retaining their type names and reference identity. By
+// default Version values decode as strings and plain wrappers may be unwrapped.
+func (d *Deserializer) SetPreserveTypes(preserve bool) {
+	d.preserveTypes = preserve
 }
 
-// Deserialize converts CLIXML bytes to Go values.
+// Reset clears document state and preserves the decoder settings.
+func (d *Deserializer) Reset() {
+	d.dec = nil
+	clear(d.objRefs)
+	clear(d.tnRefs)
+	d.depth = 0
+}
+
+// Deserialize reads a wrapped CLIXML document or a sequence of raw values.
+// References are scoped to this call and shared by its values.
 func (d *Deserializer) Deserialize(data []byte) ([]interface{}, error) {
-	// Strip UTF-8 BOM if present
-	if len(data) >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
-		data = data[3:]
+	d.Reset()
+	defer d.Reset()
+	d.dec = xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})))
+
+	first, err := d.nextSignificantToken()
+	if err != nil {
+		return nil, fmt.Errorf("%w: read first element: %w", ErrInvalidCLIXML, err)
 	}
-
-	d.dec = xml.NewDecoder(bytes.NewReader(data))
-
-	// Find root element (Objs or single Obj)
-	var root xml.StartElement
-	for {
-		tok, err := d.dec.Token()
+	se, ok := first.(xml.StartElement)
+	if !ok {
+		return nil, fmt.Errorf("%w: expected root element", ErrInvalidCLIXML)
+	}
+	if se.Name.Local == "Objs" {
+		results, err := d.deserializeList(se.Name.Local)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidCLIXML, err)
+			return nil, err
 		}
-
-		if se, ok := tok.(xml.StartElement); ok {
-			root = se
-			break
+		if _, err := d.nextSignificantToken(); err != io.EOF {
+			return nil, fmt.Errorf("%w: trailing data after Objs", ErrInvalidCLIXML)
 		}
+		return results, nil
 	}
-
 	var results []interface{}
-
-	if root.Name.Local == "Objs" {
-		// Standard list wrapper <Objs>...</Objs>
-		for {
-			val, done, err := d.deserializeNext()
-			if err != nil {
-				return nil, err
-			}
-			if done {
-				break
-			}
-			results = append(results, val)
-		}
-	} else {
-		// Single root object, e.g. <Obj>...</Obj>
-		// We already consumed the StartElement, so decode it directly.
-		val, err := d.deserializeElement(root)
+	for {
+		val, err := d.deserializeElement(se)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, val)
+		tok, err := d.nextSignificantToken()
+		if err == io.EOF {
+			return results, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: read next root: %w", ErrInvalidCLIXML, err)
+		}
+		se, ok = tok.(xml.StartElement)
+		if !ok {
+			return nil, fmt.Errorf("%w: expected another raw root", ErrInvalidCLIXML)
+		}
 	}
-
-	return results, nil
 }
 
-func (d *Deserializer) deserializeNext() (interface{}, bool, error) {
+func (d *Deserializer) nextSignificantToken() (xml.Token, error) {
 	for {
 		tok, err := d.dec.Token()
 		if err != nil {
-			return nil, false, fmt.Errorf("%w: read token: %v", ErrInvalidCLIXML, err)
+			return nil, err
 		}
-
 		switch t := tok.(type) {
-		case xml.StartElement:
-			val, err := d.deserializeElement(t)
-			return val, false, err
-
-		case xml.EndElement:
-			if t.Name.Local == "Objs" {
-				return nil, true, nil
+		case xml.Comment, xml.Directive, xml.ProcInst:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) == 0 {
+				continue
 			}
+			return nil, fmt.Errorf("%w: unexpected text", ErrInvalidCLIXML)
+		default:
+			return tok, nil
 		}
 	}
 }
 
-// deserializeElement handles element-based deserialization dispatch.
-// Type switch is idiomatic Go for multi-type dispatch.
-//
-//nolint:gocyclo // XML element type dispatch - inherent complexity
 func (d *Deserializer) deserializeElement(se xml.StartElement) (interface{}, error) {
-	// Check recursion depth before processing complex types
 	if d.depth >= d.maxDepth {
 		return nil, fmt.Errorf("%w: depth %d", ErrMaxRecursionDepth, d.maxDepth)
 	}
+	d.depth++
+	defer func() { d.depth-- }()
 
 	switch se.Name.Local {
 	case "Nil":
@@ -1380,144 +1144,31 @@ func (d *Deserializer) deserializeElement(se xml.StartElement) (interface{}, err
 			return nil, fmt.Errorf("skip nil: %w", err)
 		}
 		return nil, nil
-
-	case "S": // String
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode string: %w", err)
-		}
-		return decodeCLIXMLString(s), nil
-
-	case "I32": // Int32
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode int32: %w", err)
-		}
-		v, err := strconv.ParseInt(s, 10, 32)
-		return int32(v), err
-
-	case "I64": // Int64
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode int64: %w", err)
-		}
-		return strconv.ParseInt(s, 10, 64)
-
-	case "B": // Boolean
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode bool: %w", err)
-		}
-		return s == "true", nil
-
-	case "Db": // Double
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode double: %w", err)
-		}
-		return strconv.ParseFloat(s, 64)
-
-	case "BA": // Byte Array
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode byte array: %w", err)
-		}
-		return base64.StdEncoding.DecodeString(s)
-
-	case "G": // GUID
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode guid: %w", err)
-		}
-		return uuid.Parse(s)
-
-	case "DT": // DateTime
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode datetime: %w", err)
-		}
-		return time.Parse(time.RFC3339Nano, s)
-
-	case elemLST: // List
-		d.depth++
-		result, err := d.deserializeList()
-		d.depth--
-		return result, err
-
-	case elemDCT: // Dictionary (raw DCT without Obj wrapper)
-		d.depth++
-		result, err := d.deserializeDict()
-		d.depth--
-		return result, err
-
-	case "Obj": // Complex object
-		d.depth++
-		result, err := d.deserializeObject(se)
-		d.depth--
-		return result, err
-
-	case "Ref": // Reference to existing object
-		return d.deserializeRef(se)
-
-	case "SS": // SecureString
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode secure string: %w", err)
-		}
-		data, err := base64.StdEncoding.DecodeString(s)
+	case elemLST, elemEnumerable, elemQueue, elemStack:
+		return d.deserializeList(se.Name.Local)
+	case elemDCT:
+		entries, err := d.deserializeDict()
 		if err != nil {
-			return nil, fmt.Errorf("invalid base64 in SecureString: %w", err)
+			return nil, err
 		}
-
-		if d.decryptor != nil {
-			// Decrypt with provider
-			decrypted, err := d.decryptor.Decrypt(data)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decrypt SecureString: %w", err)
-			}
-			// Re-wrap in SecureString (using local protection if needed, or keeping raw if desired)
-			// For now, assume d.decryptor returns raw bytes that we want to protect locally?
-			// OR assume d.decryptor returns the bytes that should be stored inside SecureString.
-			// Actually, objects.NewSecureStringFromEncrypted expects bytes that *are* the internal representation.
-			// If d.decryptor returns Plaintext, we should use objects.NewSecureString(string(decrypted)).
-			// But for PSRP, the "encrypted" data is usually DPAPI or Session Key encrypted.
-			// If we decrypt it, we have plaintext. We should re-protect it locally.
-			return objects.NewSecureString(string(decrypted))
-		}
-
-		// No provider, assume data is already locally protected or we can't do anything with it
-		// Just store it as is
-		return objects.NewSecureStringFromEncrypted(data), nil
-
-	case "SB": // ScriptBlock
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode script block: %w", err)
-		}
-		return &objects.ScriptBlock{Text: decodeCLIXMLString(s)}, nil
-
-	case "Version": // Version (e.g. used in capabilities)
-		var s string
-		if err := d.dec.DecodeElement(&s, &se); err != nil {
-			return nil, fmt.Errorf("decode version: %w", err)
-		}
-		return s, nil
-
+		return plainDictionary(entries), nil
+	case "Obj":
+		return d.deserializeObject(se)
+	case "Ref":
+		return d.deserializeRef(se)
+	case "SS":
+		return d.deserializeSecureString(se)
 	default:
-		// Skip unknown elements
-		if err := d.dec.Skip(); err != nil {
-			return nil, fmt.Errorf("skip unknown: %w", err)
-		}
-		return nil, nil
+		return d.deserializePrimitive(se)
 	}
 }
 
-func (d *Deserializer) deserializeList() ([]interface{}, error) {
+func (d *Deserializer) deserializeList(tag string) ([]interface{}, error) {
 	// Pre-allocate with typical list size to reduce reallocations
 	result := make([]interface{}, 0, 8)
 
 	for {
-		tok, err := d.dec.Token()
+		tok, err := d.nextSignificantToken()
 		if err != nil {
 			return nil, err
 		}
@@ -1531,537 +1182,9 @@ func (d *Deserializer) deserializeList() ([]interface{}, error) {
 			result = append(result, val)
 
 		case xml.EndElement:
-			if t.Name.Local == elemLST {
+			if t.Name.Local == tag {
 				return result, nil
 			}
 		}
 	}
-}
-
-func (d *Deserializer) deserializeDict() (map[string]interface{}, error) {
-	// Pre-allocate with typical dict size
-	result := make(map[string]interface{}, 8)
-
-	for {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return nil, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local == "En" { // Entry
-				// Parse key and value from entry
-				key, value, err := d.deserializeDictEntry()
-				if err != nil {
-					return nil, err
-				}
-				result[key] = value
-			} else {
-				if err := d.dec.Skip(); err != nil {
-					return nil, err
-				}
-			}
-
-		case xml.EndElement:
-			if t.Name.Local == elemDCT {
-				return result, nil
-			}
-		}
-	}
-}
-
-func (d *Deserializer) deserializeDictEntry() (string, interface{}, error) {
-	var key string
-	var value interface{}
-
-	for {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return "", nil, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			// Check for N attribute to determine if this is Key or Value
-			var isKey, isValue bool
-			for _, attr := range t.Attr {
-				if attr.Name.Local == "N" {
-					switch attr.Value {
-					case "Key":
-						isKey = true
-					case "Value":
-						isValue = true
-					}
-				}
-			}
-
-			val, err := d.deserializeElement(t)
-			if err != nil {
-				return "", nil, err
-			}
-
-			if isKey {
-				if s, ok := val.(string); ok {
-					key = s
-				}
-			} else if isValue {
-				value = val
-			}
-
-		case xml.EndElement:
-			if t.Name.Local == "En" {
-				return key, value, nil
-			}
-		}
-	}
-}
-
-// deserializeObject handles PSObject deserialization with all property types.
-// Type switch is idiomatic Go for multi-type dispatch.
-//
-//nolint:gocyclo // PSObject property type dispatch - inherent complexity
-func (d *Deserializer) deserializeObject(se xml.StartElement) (interface{}, error) {
-	// Get PSObject from pool to reduce allocations
-	obj := psObjectPool.Get().(*PSObject)
-	// Reset fields for reuse
-	obj.ToString = ""
-	obj.Value = nil
-	obj.OrderedMemberKeys = nil
-	obj.Members = nil
-	// Clear Properties map (reuse underlying storage)
-	for k := range obj.Properties {
-		delete(obj.Properties, k)
-	}
-	// Clear TypeNames slice (keep capacity)
-	obj.TypeNames = obj.TypeNames[:0]
-
-	// Check for RefId attribute
-	var refID int
-	hasRefID := false
-	for _, attr := range se.Attr {
-		if attr.Name.Local == attrRefID {
-			id, err := strconv.Atoi(attr.Value)
-			if err == nil {
-				refID = id
-				hasRefID = true
-			}
-		}
-	}
-
-	var typeNames []string
-	var hasDict bool
-	depth := 0
-
-	for {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return nil, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			depth++
-			switch t.Name.Local {
-			case "TN": // TypeNames
-				typeNames, err = d.deserializeTypeNames()
-				if err != nil {
-					return nil, err
-				}
-				obj.TypeNames = typeNames
-				// Store TypeNames in reference map
-				if hasRefID {
-					for _, attr := range t.Attr {
-						if attr.Name.Local == attrRefID {
-							tnRefID, err := strconv.Atoi(attr.Value)
-							if err == nil {
-								d.tnRefs[tnRefID] = typeNames
-							}
-						}
-					}
-				}
-
-			case "TNRef": // TypeNames reference
-				for _, attr := range t.Attr {
-					if attr.Name.Local == attrRefID {
-						tnRefID, err := strconv.Atoi(attr.Value)
-						if err == nil {
-							if tn, exists := d.tnRefs[tnRefID]; exists {
-								obj.TypeNames = tn
-								typeNames = tn
-							}
-						}
-					}
-				}
-				if err := d.dec.Skip(); err != nil {
-					return nil, err
-				}
-
-			case "ToString":
-				var s string
-				if err := d.dec.DecodeElement(&s, &t); err != nil {
-					return nil, err
-				}
-				obj.ToString = decodeCLIXMLString(s)
-
-			case "Props", "MS": // Properties or Member Set
-				props, err := d.deserializeProperties()
-				if err != nil {
-					return nil, err
-				}
-				obj.Properties = props
-
-			case elemDCT: // Dictionary
-				hasDict = true
-				dict, err := d.deserializeDict()
-				if err != nil {
-					return nil, err
-				}
-				// If this is a Hashtable, return the map directly
-				if len(typeNames) > 0 && typeNames[0] == typeNameHashtable {
-					if hasRefID {
-						d.objRefs[refID] = dict
-					}
-					return dict, nil
-				}
-				// Store in object
-				for k, v := range dict {
-					obj.Properties[k] = v
-				}
-
-			case elemLST: // List
-				list, err := d.deserializeList()
-				if err != nil {
-					return nil, err
-				}
-				// Return the list directly
-				if hasRefID {
-					d.objRefs[refID] = list
-				}
-				return list, nil
-
-			default:
-				// Attempt to deserialize as inner value or property
-				var name string
-				for _, attr := range t.Attr {
-					if attr.Name.Local == "N" {
-						name = attr.Value
-						break
-					}
-				}
-
-				val, err := d.deserializeElement(t)
-				if err != nil {
-					return nil, err
-				}
-
-				if val != nil {
-					if name != "" {
-						obj.Properties[name] = val
-					} else {
-						// Inner wrapped value
-						obj.Value = val
-					}
-				}
-			}
-
-		case xml.EndElement:
-			if t.Name.Local == "Obj" {
-				// Store object in reference map
-				if hasRefID {
-					// Hashtables (dictionaries) are registered during their own deserialization
-					isHashtable := hasDict && len(typeNames) > 0 && typeNames[0] == typeNameHashtable
-					if !isHashtable {
-						d.objRefs[refID] = obj
-					}
-				}
-				return obj, nil
-			}
-			depth--
-		}
-	}
-}
-
-func (d *Deserializer) deserializeTypeNames() ([]string, error) {
-	var typeNames []string
-
-	for {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return nil, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local == "T" {
-				var tn string
-				if err := d.dec.DecodeElement(&tn, &t); err != nil {
-					return nil, err
-				}
-				typeNames = append(typeNames, tn)
-			}
-
-		case xml.EndElement:
-			if t.Name.Local == "TN" {
-				return typeNames, nil
-			}
-		}
-	}
-}
-
-func (d *Deserializer) deserializeProperties() (map[string]interface{}, error) {
-	props := make(map[string]interface{})
-
-	for {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return nil, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			// Get property name from N attribute
-			var propName string
-			for _, attr := range t.Attr {
-				if attr.Name.Local == "N" {
-					propName = attr.Value
-					break
-				}
-			}
-
-			val, err := d.deserializeElement(t)
-			if err != nil {
-				return nil, err
-			}
-
-			if propName != "" {
-				props[propName] = val
-			}
-
-		case xml.EndElement:
-			if t.Name.Local == "Props" || t.Name.Local == "MS" {
-				return props, nil
-			}
-		}
-	}
-}
-
-func (d *Deserializer) deserializeRef(se xml.StartElement) (interface{}, error) {
-	// Get RefId from attributes
-	for _, attr := range se.Attr {
-		if attr.Name.Local == attrRefID {
-			refID, err := strconv.Atoi(attr.Value)
-			if err != nil {
-				return nil, err
-			}
-			if obj, exists := d.objRefs[refID]; exists {
-				if err := d.dec.Skip(); err != nil {
-					return nil, err
-				}
-				return obj, nil
-			}
-			if err := d.dec.Skip(); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("reference to unknown object: RefId=%d", refID)
-		}
-	}
-	if err := d.dec.Skip(); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("ref element missing RefId attribute")
-}
-
-// PowerShellToPSObject converts a PowerShell object to a PSObject for serialization
-// Structure:
-// Root Object (Generic wrapper)
-//   - Extended Properties (ApartmentState, HostInfo, etc.)
-//   - Property "PowerShell" -> Inner Object (Cmds, History, etc.)
-func PowerShellToPSObject(p *objects.PowerShell) *PSObject {
-	// 1. Create the Inner "PowerShell" object
-	cmds := make([]interface{}, len(p.Commands))
-	for i, c := range p.Commands {
-		cmds[i] = CommandToPSObject(&c)
-	}
-
-	// Wrap cmds in TypedList with correct List<PSObject> TypeNames (per pypsrp/PowerShell reference)
-	// pypsrp lines 440-447: System.Collections.Generic.List`1[[System.Management.Automation.PSObject, ...]]
-	cmdsListTypeName := "System.Collections.Generic.List`1[[System.Management.Automation.PSObject, " +
-		"System.Management.Automation, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35]]"
-	cmdsWrapper := &TypedList{
-		TypeNames: []string{cmdsListTypeName, "System.Object"},
-		Items:     cmds,
-	}
-
-	innerPS := &PSObject{
-		// PowerShell's CreateEmptyPSObject() omits TypeNames for remoting (EncodeAndDecode.cs:401-403)
-		// PowerShell uses Members (MS), not Properties (Props) for remoting objects
-		Members: make(map[string]interface{}),
-	}
-	// Inner PowerShell object (ToPSObjectForRemoting)
-	// Has: Cmds, IsNested, History, RedirectShellErrorOutputPipe
-	innerPS.Members["Cmds"] = cmdsWrapper
-	innerPS.Members["IsNested"] = p.IsNested                // IS in inner object per PowerShell reference
-	innerPS.Members["History"] = nil                        // Nil is accepted
-	innerPS.Members["RedirectShellErrorOutputPipe"] = false // pypsrp uses false
-	innerPS.Members["ExtraCmds"] = nil                      // pypsrp includes ExtraCmds as Nil
-
-	// Set order to match pypsrp: IsNested, ExtraCmds, Cmds, History, RedirectShellErrorOutputPipe
-	innerPS.OrderedMemberKeys = []string{"IsNested", "ExtraCmds", "Cmds", "History", "RedirectShellErrorOutputPipe"}
-
-	// 2. Create the Root Wrapper object
-	// MS-PSRP spec section 2.2.2.10 example clearly shows ROOT uses <MS> (Members)
-	// We incorrectly switched to Properties based on PowerShell source, but
-	// the actual CLIXML wire format in the spec example uses <MS>
-	root := &PSObject{
-		Members: make(map[string]interface{}), // Members (<MS>) per spec example
-	}
-
-	// 3. Add properties to Root (as Members, per MS-PSRP spec example)
-	root.Members["NoInput"] = p.NoInput
-	// ApartmentState: pypsrp uses System.Management.Automation.Runspaces.ApartmentState
-	root.Members["ApartmentState"] = &PSRPEnum{
-		Type:     "System.Management.Automation.Runspaces.ApartmentState",
-		Value:    2, // Unknown
-		ToString: "UNKNOWN",
-	}
-
-	// RemoteStreamOptions: pypsrp uses 15
-	// (AddInvocationInfo | AddInvocationInfoToError | AddInvocationInfoToWarning | AddInvocationInfoToDebug)
-	root.Members["RemoteStreamOptions"] = &PSRPEnum{
-		Type:     "System.Management.Automation.Runspaces.RemoteStreamOptions",
-		Value:    15,
-		ToString: "AddInvocationInfo",
-	}
-
-	root.Members["AddToHistory"] = false // pypsrp uses false
-	root.Members["IsNested"] = p.IsNested
-
-	// 4. HostInfo - per MS-PSRP spec and pypsrp
-	hostInfoProps := make(map[string]interface{})
-	hostInfoProps["_isHostNull"] = true
-	hostInfoProps["_isHostUINull"] = true
-	hostInfoProps["_isHostRawUINull"] = true
-	hostInfoProps["_useRunspaceHost"] = true
-
-	// HostInfo uses Members (MS)
-	root.Members["HostInfo"] = &PSObject{
-		Members:           hostInfoProps,
-		OrderedMemberKeys: []string{"_isHostNull", "_isHostUINull", "_isHostRawUINull", "_useRunspaceHost"},
-	}
-
-	// 5. Nest the Inner PowerShell Object
-	root.Members["PowerShell"] = innerPS
-
-	// Set the order to match pypsrp template:
-	// NoInput, ApartmentState, RemoteStreamOptions, AddToHistory, HostInfo, PowerShell, IsNested
-	root.OrderedMemberKeys = []string{
-		"NoInput",
-		"ApartmentState",
-		"RemoteStreamOptions",
-		"AddToHistory",
-		"HostInfo",
-		"PowerShell",
-		"IsNested",
-	}
-
-	return root
-}
-
-// CommandToPSObject converts a Command object to a PSObject for serialization
-func CommandToPSObject(c *objects.Command) *PSObject {
-	var params []interface{}
-	for _, p := range c.Parameters {
-		if p.Name != "" {
-			// Named parameter
-			// PyPSRP sends Name and Value in the same object, without "-" prefix on Name
-			// Example: <Obj><MS><S N="N">Command</S><S N="V">hostname</S></MS></Obj>
-			val := p.Value
-			// Logic hole: If value is nil, is it a Switch?
-			// For now, if it's nil, we explicitly set it to nil (V=nil).
-			// If it's a switch parameter, the caller (PowerShell) typically sets value to true/false.
-
-			obj := &PSObject{
-				Members: map[string]interface{}{
-					"N": p.Name,
-					"V": val,
-				},
-				OrderedMemberKeys: []string{"N", "V"},
-			}
-			params = append(params, obj)
-		} else {
-			// Positional argument (Value only)
-			if p.Value != nil {
-				valObj := &PSObject{
-					Members: map[string]interface{}{
-						"N": nil,
-						"V": p.Value,
-					},
-					OrderedMemberKeys: []string{"N", "V"},
-				}
-				params = append(params, valObj)
-			}
-		}
-	}
-
-	obj := &PSObject{
-		Members: make(map[string]interface{}),
-	}
-
-	obj.Members["Cmd"] = c.Name
-	// Revert IsScript to boolean false (server requires System.Boolean)
-	obj.Members["IsScript"] = c.IsScript
-	obj.Members["UseLocalScope"] = nil // Nil, not false (per PowerShell reference)
-	// Merge flags - Use PSRPEnum for ALL versions to satisfy strict type requirements
-	noneEnum := &PSRPEnum{
-		Type:     "System.Management.Automation.Runspaces.PipelineResultTypes",
-		Value:    0, // None
-		ToString: "None",
-	}
-
-	// V2 backwards compatibility properties
-	// Spec EXAMPLE (2.2.2.10) uses SINGULAR. Server error "missing MergeMyResult" confirms SINGULAR is required.
-	obj.Members["MergeMyResult"] = noneEnum
-	obj.Members["MergeToResult"] = noneEnum
-	obj.Members["MergePreviousResults"] = noneEnum // Maps to MergeUnclaimedPreviousCommandResults
-
-	// V2.1 merge properties only (PowerShell ToPSObjectForRemoting)
-	// Ruby template INCLUDES these - they ARE required!
-	obj.Members["MergeError"] = noneEnum
-	obj.Members["MergeWarning"] = noneEnum
-	obj.Members["MergeVerbose"] = noneEnum
-	obj.Members["MergeDebug"] = noneEnum
-
-	// Wrap Args in TypedList with correct List<PSObject> TypeNames
-	argsListTypeName := "System.Collections.Generic.List`1[[System.Management.Automation.PSObject, " +
-		"System.Management.Automation, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35]]"
-	argsWrapper := &TypedList{
-		TypeNames: []string{argsListTypeName, "System.Object"},
-		Items:     params,
-	}
-	obj.Members["Args"] = argsWrapper
-
-	// Set order to match Ruby template
-	obj.OrderedMemberKeys = []string{
-		"Cmd", "IsScript", "UseLocalScope",
-		"MergeMyResult", "MergeToResult", "MergePreviousResults",
-		"MergeError", "MergeWarning", "MergeVerbose", "MergeDebug",
-		"Args",
-	}
-
-	return obj
-}
-
-// CommandParameterToPSObject converts a CommandParameter to a PSObject for serialization
-func CommandParameterToPSObject(p *objects.CommandParameter) *PSObject {
-	// CommandParameter also uses CreateEmptyPSObject() - no TypeNames
-	obj := &PSObject{
-		Members: make(map[string]interface{}), // Members (MS), not Properties (Props)!
-	}
-
-	// Per pypsrp lines 650-652: use "N" and "V" not "Name" and "Value"
-	obj.Members["N"] = p.Name
-	obj.Members["V"] = p.Value
-
-	return obj
 }

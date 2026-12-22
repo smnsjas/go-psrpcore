@@ -256,11 +256,28 @@ func (p *Pipeline) SkipInvokeSend() {
 
 // CreateMessage serializes the command definition for an external transport.
 func (p *Pipeline) CreateMessage() (*messages.Message, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	serializer := serialization.NewSerializer()
+	var clientHost host.Host
+	var hasUI bool
+	if p.transport != nil {
+		clientHost = p.transport.Host()
+		if _, noop := clientHost.(*host.NullHost); noop {
+			clientHost = nil
+		}
+		hasUI = clientHost != nil && clientHost.UI() != nil
+	}
+	serializer := serialization.NewSerializerWithEncryption(p.EncryptionProvider())
 	defer serializer.Close()
-	cmdData, err := serializer.SerializeRaw(p.powerShell)
+
+	p.mu.RLock()
+	definition := *p.powerShell
+	if clientHost != nil && definition.HostInfo != nil {
+		info := *definition.HostInfo
+		info.IsHostNull = false
+		info.IsHostUINull = !hasUI
+		definition.HostInfo = &info
+	}
+	cmdData, err := serializer.SerializeRaw(&definition)
+	p.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("serialize command: %w", err)
 	}
@@ -357,6 +374,14 @@ func (p *Pipeline) AddArgument(value interface{}) *Pipeline {
 	return p.AddParameter("", value)
 }
 
+// SetNoInput controls whether the server should expect pipeline input.
+func (p *Pipeline) SetNoInput(noInput bool) *Pipeline {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.powerShell.NoInput = noInput
+	return p
+}
+
 // SetChannelTimeout sets the timeout for channel send operations when buffers are full.
 // The default is DefaultChannelTimeout (5 seconds).
 // Setting a longer timeout allows for slower consumers, while a shorter timeout provides faster failure detection.
@@ -431,8 +456,8 @@ func (p *Pipeline) Invoke(ctx context.Context) error {
 	return nil
 }
 
-// Stop sends a signal to stop the running pipeline.
-// It sends a SIGNAL message (MS-PSRP 2.2.2.10) and transitions to StateStopping.
+// Stop signals the running pipeline through its transport. A successful
+// acknowledgment transitions it to Stopped. A failed signal fails the pipeline.
 func (p *Pipeline) Stop(ctx context.Context) error {
 	p.logInfo("Stop called")
 	p.mu.Lock()
@@ -444,11 +469,26 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	p.state = StateStopping
 	p.mu.Unlock()
 
-	msg := messages.NewSignal(p.runspaceID, p.id)
-	if err := p.sendMessage(ctx, msg); err != nil {
-		return fmt.Errorf("send signal: %w", err)
+	transport, ok := p.transport.(interface {
+		SignalPipeline(context.Context, uuid.UUID) error
+	})
+	var err error
+	if ok {
+		signalCtx, cancel := p.operationContext(ctx)
+		defer cancel()
+		err = transport.SignalPipeline(signalCtx, p.id)
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil && p.State() == StateStopped {
+			return nil
+		}
+	} else {
+		err = errors.ErrUnsupported
 	}
-
+	if err != nil {
+		err = fmt.Errorf("signal pipeline: %w", err)
+		p.Fail(err)
+		return err
+	}
+	p.transition(StateStopped, nil)
 	return nil
 }
 
@@ -463,7 +503,7 @@ func (p *Pipeline) SendInput(ctx context.Context, data interface{}) error {
 	}
 	p.mu.Unlock()
 
-	serializer := serialization.NewSerializer()
+	serializer := serialization.NewSerializerWithEncryption(p.EncryptionProvider())
 	defer serializer.Close()
 	// A transport may retain the message beyond this call.
 	xmlData, err := serializer.SerializeRaw(data)
@@ -504,7 +544,7 @@ func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) erro
 	// Serialize each item individually into its own PIPELINE_INPUT message
 	msgs := make([]*messages.Message, 0, len(items))
 	for _, item := range items {
-		serializer := serialization.NewSerializer()
+		serializer := serialization.NewSerializerWithEncryption(p.EncryptionProvider())
 		xmlData, err := serializer.SerializeRaw(item)
 		serializer.Close()
 		if err != nil {
@@ -697,33 +737,15 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 			// Simple int32 value (used in unit tests)
 			stateVal = v
 		case *serialization.PSObject:
-			// Complex PSObject (real server response)
-			// Look for PipelineState in Members first, then Properties
-			var found bool
-			if ps, ok := v.Members["PipelineState"]; ok {
-				if psInt, ok := ps.(int32); ok {
-					stateVal = psInt
-					found = true
-				}
-			}
-			if !found {
-				if ps, ok := v.Properties["PipelineState"]; ok {
-					if psInt, ok := ps.(int32); ok {
-						stateVal = psInt
-						found = true
-					}
-				}
-			}
-			if !found {
+			value, _ := v.Get("PipelineState")
+			var ok bool
+			stateVal, ok = value.(int32)
+			if !ok {
 				p.Fail(errors.New("parse pipeline state: missing PipelineState"))
 				return nil
 			}
-			// Extract exception info if present
-			if exc, ok := v.Members["ExceptionAsErrorRecord"]; ok {
-				exception = exc
-			} else if exc, ok := v.Properties["ExceptionAsErrorRecord"]; ok {
-				exception = exc
-			}
+			exception, _ = v.Get("ExceptionAsErrorRecord")
+
 		default:
 			p.Fail(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v))
 			return nil
@@ -754,13 +776,20 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 		}
 
 	case messages.MessageTypePipelineHostCall:
-		go func() {
-			// Handle host call in background
-			if err := p.handleHostCall(p.ctx, msg); err != nil {
-				// Signal failure if host call handling failed (likely transport or protocol error)
-				p.transition(StateFailed, fmt.Errorf("handle host call: %w", err))
-			}
-		}()
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if transport, ok := p.transport.(interface {
+			QueuePipelineHostCall(context.Context, *messages.Message, func() bool, func(error)) error
+		}); ok {
+			completedNormally := func() bool { return p.State() == StateCompleted }
+			return transport.QueuePipelineHostCall(p.ctx, msg, completedNormally, func(err error) {
+				if err != nil && p.ctx.Err() == nil {
+					p.Fail(fmt.Errorf("handle host call: %w", err))
+				}
+			})
+		}
+		return p.handleHostCall(p.ctx, msg)
 	}
 
 	return nil
@@ -769,7 +798,7 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 // handleHostCall processes a PIPELINE_HOST_CALL message and sends a response.
 func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) error {
 	// Decode the RemoteHostCall from the message data
-	call, err := host.DecodeRemoteHostCall(msg.Data)
+	call, err := host.DecodeRemoteHostCallWithEncryption(msg.Data, p.EncryptionProvider())
 	if err != nil {
 		return fmt.Errorf("decode host call: %w", err)
 	}
@@ -777,9 +806,13 @@ func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) er
 	// Execute the host callback
 	h := p.transport.Host()
 	response := host.NewCallbackHandler(h).HandleCall(call)
-
-	// Encode the response
-	responseData, err := host.EncodeRemoteHostResponse(response)
+	if call.CallID == -100 {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	responseData, err := host.EncodeRemoteHostResponseWithEncryption(response, p.EncryptionProvider())
 	if err != nil {
 		return fmt.Errorf("encode host response: %w", err)
 	}
@@ -793,6 +826,16 @@ func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) er
 	return nil
 }
 
+// EncryptionProvider returns the owning session's provider, if negotiated.
+func (p *Pipeline) EncryptionProvider() serialization.EncryptionProvider {
+	if transport, ok := p.transport.(interface {
+		EncryptionProvider() serialization.EncryptionProvider
+	}); ok {
+		return transport.EncryptionProvider()
+	}
+	return nil
+}
+
 func isTerminal(state State) bool {
 	return state == StateCompleted || state == StateFailed || state == StateStopped || state == StateDisconnected
 }
@@ -800,7 +843,7 @@ func isTerminal(state State) bool {
 // transition updates the state and signals completion if needed.
 func (p *Pipeline) transition(newState State, err error) {
 	p.mu.Lock()
-	if p.state == newState || isTerminal(p.state) {
+	if p.state == newState || isTerminal(p.state) || (p.state == StateStopping && !isTerminal(newState)) {
 		p.mu.Unlock()
 		return
 	}

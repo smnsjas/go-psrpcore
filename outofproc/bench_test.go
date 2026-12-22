@@ -9,17 +9,32 @@ import (
 )
 
 func BenchmarkParsePacket(b *testing.B) {
-	// Setup a sample packet line
 	guid := uuid.New()
-	data := []byte("some test data payload")
-	encoded := base64.StdEncoding.EncodeToString(data)
-	line := fmt.Sprintf("<Data Stream='Default' PSGuid='%s'>%s</Data>", guid, encoded)
+	data := base64.StdEncoding.EncodeToString(make([]byte, 32*1024))
+	line := fmt.Sprintf("<Data Stream='Default' PSGuid='%s'>%s", guid, data)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, err := parsePacket(line)
-		if err != nil {
-			b.Fatalf("parsePacket failed: %v", err)
+	for _, tc := range []struct {
+		name, input string
+		valid       bool
+	}{
+		{"valid", line + "</Data>", true},
+		{"missingEnd", line, false},
+	} {
+		for _, parser := range []struct {
+			name string
+			fast bool
+		}{{"validatedBase64", true}, {"xmlTokens", false}} {
+			b.Run(tc.name+"/"+parser.name, func(b *testing.B) {
+				input := []byte(tc.input)
+				b.SetBytes(int64(len(input)))
+				b.ReportAllocs()
+				for b.Loop() {
+					_, err := parsePacket(input, parser.fast)
+					if (err == nil) != tc.valid {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }

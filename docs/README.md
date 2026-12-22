@@ -10,7 +10,7 @@ This directory contains detailed design documents, performance analysis, and arc
 ## Security & Implementation
 
 - [Session Key Implementation Guide](session-key-implementation-guide.md)  
-  Guide for implementing the required crypto components for SecureString support (RSA key exchange, AES-256-CBC).
+  Negotiating a key, using secure values and testing against local PowerShell.
 
 ## Performance
 

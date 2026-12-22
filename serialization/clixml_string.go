@@ -1,6 +1,7 @@
 package serialization
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -10,7 +11,8 @@ const hexDigits = "0123456789ABCDEF"
 
 // decodeCLIXMLString decodes PowerShell's _xHHHH_ escape sequences in a CLIXML
 // string value. PowerShell uses this proprietary encoding for control characters
-// and characters above U+FFFF (encoded as UTF-16 surrogate pairs).
+// and characters above U+FFFF (encoded as UTF-16 surrogate pairs). An unpaired
+// surrogate cannot be represented in UTF-8 and causes a decoding error.
 //
 // Examples:
 //
@@ -19,50 +21,48 @@ const hexDigits = "0123456789ABCDEF"
 //	"_x0000_"          → "\x00"
 //	"_xD834__xDD1E_"   → "𝄞" (U+1D11E, surrogate pair)
 //	"_x005F_x000D_"    → "_x000D_" (escaped underscore, literal text)
-func decodeCLIXMLString(s string) string {
+func decodeCLIXMLString(s string) (string, error) {
 	// Fast path: if there's no _x or _X pattern, nothing to decode.
 	if !containsCLIXMLEscape(s) {
-		return s
+		return s, nil
 	}
 
 	var b strings.Builder
 	b.Grow(len(s))
 
-	i := 0
-	for i < len(s) {
-		// Check for _xHHHH_ pattern (need at least 7 chars remaining).
-		if i+7 <= len(s) && s[i] == '_' && (s[i+1] == 'x' || s[i+1] == 'X') &&
-			isHexDigit(s[i+2]) && isHexDigit(s[i+3]) &&
-			isHexDigit(s[i+4]) && isHexDigit(s[i+5]) && s[i+6] == '_' {
-
-			codeUnit := parseHex4(s[i+2 : i+6])
-
-			// Check for UTF-16 surrogate pair: high surrogate followed by low surrogate.
-			if codeUnit >= 0xD800 && codeUnit <= 0xDBFF && i+14 <= len(s) {
-				if s[i+7] == '_' && (s[i+8] == 'x' || s[i+8] == 'X') &&
-					isHexDigit(s[i+9]) && isHexDigit(s[i+10]) &&
-					isHexDigit(s[i+11]) && isHexDigit(s[i+12]) && s[i+13] == '_' {
-
-					low := parseHex4(s[i+9 : i+13])
-					if low >= 0xDC00 && low <= 0xDFFF {
-						r := utf16.DecodeRune(rune(codeUnit), rune(low))
-						b.WriteRune(r)
-						i += 14
-						continue
-					}
-				}
-			}
-
-			b.WriteRune(rune(codeUnit))
-			i += 7
+	for i := 0; i < len(s); {
+		codeUnit, ok := readEscape(s[i:])
+		if !ok {
+			b.WriteByte(s[i])
+			i++
 			continue
 		}
-
-		b.WriteByte(s[i])
-		i++
+		i += 7
+		if codeUnit >= 0xD800 && codeUnit <= 0xDBFF {
+			if low, hasLow := readEscape(s[i:]); hasLow && low >= 0xDC00 && low <= 0xDFFF {
+				b.WriteRune(utf16.DecodeRune(rune(codeUnit), rune(low)))
+				i += 7
+				continue
+			}
+		}
+		if codeUnit >= 0xD800 && codeUnit <= 0xDFFF {
+			return "", fmt.Errorf("%w: unpaired UTF-16 surrogate U+%04X in escaped string", ErrInvalidCLIXML, codeUnit)
+		}
+		b.WriteRune(rune(codeUnit))
 	}
+	return b.String(), nil
+}
 
-	return b.String()
+func readEscape(s string) (uint16, bool) {
+	if len(s) < 7 || s[0] != '_' || (s[1] != 'x' && s[1] != 'X') || s[6] != '_' {
+		return 0, false
+	}
+	for i := 2; i < 6; i++ {
+		if !isHexDigit(s[i]) {
+			return 0, false
+		}
+	}
+	return parseHex4(s[2:6]), true
 }
 
 // encodeCLIXMLString encodes a Go string into PowerShell's CLIXML string format.
@@ -92,13 +92,10 @@ func encodeCLIXMLString(s string) string {
 		}
 
 		if needsCLIXMLCharEscape(r) {
-			if r > 0xFFFF {
-				// Supplementary plane character: encode as UTF-16 surrogate pair.
-				high, low := utf16.EncodeRune(r)
-				writeHex4(&b, uint16(high))
-				writeHex4(&b, uint16(low))
-			} else {
-				writeHex4(&b, uint16(r))
+			// Supplementary characters are escaped as two UTF-16 code units.
+			var buf [2]uint16
+			for _, unit := range utf16.AppendRune(buf[:0], r) {
+				writeHex4(&b, unit)
 			}
 		} else {
 			b.WriteRune(r)
@@ -132,7 +129,7 @@ func needsCLIXMLCharEscape(r rune) bool {
 	return r <= 0x1F || // C0 control characters (null, tab, CR, LF, etc.)
 		(r >= 0x7F && r <= 0x9F) || // DEL + C1 control characters
 		(r >= 0xD800 && r <= 0xDFFF) || // Surrogates (shouldn't appear in valid Go strings)
-		r > 0xFFFF // Supplementary plane (emoji, musical symbols, etc.)
+		r >= 0xFFFE // Noncharacters disallowed in XML and supplementary plane characters.
 }
 
 // containsCLIXMLEscape reports whether the string might contain _xHHHH_ sequences.

@@ -4,22 +4,28 @@ package serialization
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/smnsjas/go-psrpcore/objects"
 )
 
+const sampleGreeting = "hello"
+
+const stringCase = "string"
+
 func TestSerializePrimitives(t *testing.T) {
 	t.Parallel()
+	const i32Payload = "<I32>42</I32>"
 	tests := []struct {
 		name     string
 		value    interface{}
 		contains string
 	}{
-		{"string", "hello", "<S>hello</S>"},
-		{"int", 42, "<I32>42</I32>"},
-		{"int32", int32(42), "<I32>42</I32>"},
+		{stringCase, sampleGreeting, "<S>hello</S>"},
+		{"native int", 42, i32Payload},
+		{"int32", int32(42), i32Payload},
 		{"int64", int64(9999999999), "<I64>9999999999</I64>"},
 		{"bool true", true, "<B>true</B>"},
 		{"bool false", false, "<B>false</B>"},
@@ -115,32 +121,32 @@ func TestDeserializePrimitives(t *testing.T) {
 		expected interface{}
 	}{
 		{
-			name:     "string",
+			name:     stringCase,
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S>hello</S></Objs>`,
-			expected: "hello",
+			expected: sampleGreeting,
 		},
 		{
-			name:     "int32",
+			name:     "I32",
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><I32>42</I32></Objs>`,
 			expected: int32(42),
 		},
 		{
-			name:     "int64",
+			name:     "I64",
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><I64>9999999999</I64></Objs>`,
 			expected: int64(9999999999),
 		},
 		{
-			name:     "bool true",
+			name:     "true B",
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><B>true</B></Objs>`,
 			expected: true,
 		},
 		{
-			name:     "bool false",
+			name:     "false B",
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><B>false</B></Objs>`,
 			expected: false,
 		},
 		{
-			name:     "nil",
+			name:     "Nil element",
 			clixml:   `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Nil/></Objs>`,
 			expected: nil,
 		},
@@ -208,7 +214,7 @@ func TestRoundTrip(t *testing.T) {
 		name  string
 		value interface{}
 	}{
-		{"string", "hello world"},
+		{stringCase, plainMessage},
 		{"int", int32(12345)},
 		{"bool", true},
 		{"list", []interface{}{"x", "y", "z"}},
@@ -259,12 +265,12 @@ func TestRoundTrip(t *testing.T) {
 func TestPSObjectRoundTrip(t *testing.T) {
 	t.Parallel()
 	obj := &PSObject{
-		TypeNames: []string{"System.Management.Automation.PSCustomObject", "System.Object"},
+		TypeNames: []string{"System.Management.Automation.PSCustomObject", typeNameObject},
 		Properties: map[string]interface{}{
-			"Name":   "John Doe",
-			"Age":    int32(30),
-			"Active": true,
-			"Score":  3.14,
+			"FullName": "John Doe",
+			"Age":      int32(30),
+			"Active":   true,
+			"Score":    3.14,
 		},
 		ToString: "John Doe (30)",
 	}
@@ -302,15 +308,8 @@ func TestPSObjectRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Verify Properties
-	if got.Properties["Name"] != "John Doe" {
-		t.Errorf("Name: got %v, want %v", got.Properties["Name"], "John Doe")
-	}
-	if got.Properties["Age"] != int32(30) {
-		t.Errorf("Age: got %v, want %v", got.Properties["Age"], int32(30))
-	}
-	if got.Properties["Active"] != true {
-		t.Errorf("Active: got %v, want %v", got.Properties["Active"], true)
+	if !maps.Equal(got.Properties, obj.Properties) {
+		t.Errorf("Properties: got %v, want %v", got.Properties, obj.Properties)
 	}
 
 	// Verify ToString
@@ -361,15 +360,8 @@ func TestHashtableRoundTrip(t *testing.T) {
 		t.Fatalf("expected map[string]interface{}, got %T", results[0])
 	}
 
-	// Verify all keys are present
-	if got["key1"] != "value1" {
-		t.Errorf("key1: got %v, want %v", got["key1"], "value1")
-	}
-	if got["key2"] != int32(42) {
-		t.Errorf("key2: got %v, want %v", got["key2"], int32(42))
-	}
-	if got["key3"] != true {
-		t.Errorf("key3: got %v, want %v", got["key3"], true)
+	if !maps.Equal(got, hashtable) {
+		t.Errorf("Hashtable: got %v, want %v", got, hashtable)
 	}
 }
 
@@ -379,7 +371,7 @@ func TestReferenceTracking(t *testing.T) {
 	shared := &PSObject{
 		TypeNames: []string{"Shared.Object"},
 		Properties: map[string]interface{}{
-			"Value": "shared data",
+			"SharedValue": "shared data",
 		},
 	}
 
@@ -436,18 +428,19 @@ func TestReferenceTracking(t *testing.T) {
 
 func TestTypeNameReuse(t *testing.T) {
 	t.Parallel()
+	const customType = "Custom.Type"
 	// Create two objects with the same TypeNames
 	obj1 := &PSObject{
-		TypeNames: []string{"Custom.Type", "System.Object"},
+		TypeNames: []string{customType, typeNameObject},
 		Properties: map[string]interface{}{
-			"Value": "first",
+			"FirstValue": "first",
 		},
 	}
 
 	obj2 := &PSObject{
-		TypeNames: []string{"Custom.Type", "System.Object"},
+		TypeNames: []string{customType, typeNameObject},
 		Properties: map[string]interface{}{
-			"Value": "second",
+			"SecondValue": "second",
 		},
 	}
 
@@ -463,7 +456,7 @@ func TestTypeNameReuse(t *testing.T) {
 	t.Logf("Serialized with TypeName reuse:\n%s", string(data))
 
 	// Verify TNRef is present (TypeNames reference)
-	if !strings.Contains(string(data), "TNRef") {
+	if !strings.Contains(string(data), elemTypeNameRef) {
 		t.Error("expected TNRef element for reused TypeNames")
 	}
 
@@ -495,8 +488,8 @@ func TestTypeNameReuse(t *testing.T) {
 		if len(obj.TypeNames) != 2 {
 			t.Errorf("item %d: expected 2 TypeNames, got %d", i, len(obj.TypeNames))
 		}
-		if obj.TypeNames[0] != "Custom.Type" {
-			t.Errorf("item %d: TypeNames[0] = %q, want %q", i, obj.TypeNames[0], "Custom.Type")
+		if obj.TypeNames[0] != customType {
+			t.Errorf("item %d: TypeNames[0] = %q, want %q", i, obj.TypeNames[0], customType)
 		}
 	}
 }
@@ -542,9 +535,8 @@ func TestNestedObjects(t *testing.T) {
 		t.Fatalf("expected *PSObject, got %T", results[0])
 	}
 
-	// Verify parent properties
-	if got.Properties["Name"] != "parent" {
-		t.Errorf("Name: got %v, want %v", got.Properties["Name"], "parent")
+	if got.Properties["Name"] != parent.Properties["Name"] {
+		t.Errorf("Name: got %v, want %v", got.Properties["Name"], parent.Properties["Name"])
 	}
 
 	// Verify nested child
@@ -553,13 +545,14 @@ func TestNestedObjects(t *testing.T) {
 		t.Fatalf("expected Child to be *PSObject, got %T", got.Properties["Child"])
 	}
 
-	if child.Properties["InnerValue"] != "nested data" {
-		t.Errorf("InnerValue: got %v, want %v", child.Properties["InnerValue"], "nested data")
+	if !maps.Equal(child.Properties, nested.Properties) {
+		t.Errorf("child properties: got %v, want %v", child.Properties, nested.Properties)
 	}
 }
 
 func TestErrorRecordSerialization(t *testing.T) {
 	t.Parallel()
+	const testCommand = "Test-Command"
 	errRec := &objects.ErrorRecord{
 		Exception: objects.ExceptionInfo{
 			Type:       "System.InvalidOperationException",
@@ -569,11 +562,11 @@ func TestErrorRecordSerialization(t *testing.T) {
 		FullyQualifiedErrorID: "ErrorId123",
 		CategoryInfo: objects.CategoryInfo{
 			Category: objects.ErrorCategoryInvalidOperation,
-			Activity: "Test-Command",
+			Activity: testCommand,
 			Reason:   "InvalidOperation",
 		},
 		InvocationInfo: &objects.InvocationInfo{
-			MyCommand:        "Test-Command",
+			MyCommand:        testCommand,
 			ScriptName:       "test.ps1",
 			ScriptLineNumber: 42,
 		},
@@ -593,10 +586,10 @@ func TestErrorRecordSerialization(t *testing.T) {
 	}
 
 	// Verify key fields are present
-	if !strings.Contains(string(data), "Something went wrong") {
+	if !strings.Contains(string(data), errRec.Exception.Message) {
 		t.Error("expected exception message in serialized data")
 	}
-	if !strings.Contains(string(data), "ErrorId123") {
+	if !strings.Contains(string(data), errRec.FullyQualifiedErrorID) {
 		t.Error("expected FullyQualifiedErrorId in serialized data")
 	}
 
@@ -622,8 +615,8 @@ func TestErrorRecordSerialization(t *testing.T) {
 	}
 
 	// Verify FullyQualifiedErrorId
-	if obj.Properties["FullyQualifiedErrorId"] != "ErrorId123" {
-		t.Errorf("FullyQualifiedErrorID: got %v, want %v", obj.Properties["FullyQualifiedErrorId"], "ErrorId123")
+	if obj.Properties["FullyQualifiedErrorId"] != errRec.FullyQualifiedErrorID {
+		t.Errorf("FullyQualifiedErrorID: got %v, want %v", obj.Properties["FullyQualifiedErrorId"], errRec.FullyQualifiedErrorID)
 	}
 
 	// Verify Exception
@@ -631,8 +624,8 @@ func TestErrorRecordSerialization(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected Exception to be *PSObject, got %T", obj.Properties["Exception"])
 	}
-	if exception.Properties["Message"] != "Something went wrong" {
-		t.Errorf("Exception.Message: got %v, want %v", exception.Properties["Message"], "Something went wrong")
+	if exception.Properties["Message"] != errRec.Exception.Message {
+		t.Errorf("Exception.Message: got %v, want %v", exception.Properties["Message"], errRec.Exception.Message)
 	}
 }
 

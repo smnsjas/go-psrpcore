@@ -40,7 +40,7 @@ func TestProgressRecordRoundTrip(t *testing.T) {
 	}
 
 	// Verify TypeNames
-	if len(psObj.TypeNames) < 1 || psObj.TypeNames[0] != "System.Management.Automation.ProgressRecord" {
+	if len(psObj.TypeNames) < 1 || psObj.TypeNames[0] != typeNameProgressRecord {
 		t.Errorf("expected TypeName 'System.Management.Automation.ProgressRecord', got %v", psObj.TypeNames)
 	}
 
@@ -51,9 +51,9 @@ func TestProgressRecordRoundTrip(t *testing.T) {
 	}{
 		{"ActivityId", int32(10)},
 		{"ParentActivityId", int32(5)},
-		{"Activity", "Deploying application"},
-		{"StatusDescription", "Step 2/5"},
-		{"CurrentOperation", "Uploading files"},
+		{"Activity", original.Activity},
+		{"StatusDescription", original.StatusDescription},
+		{"CurrentOperation", original.CurrentOperation},
 		{"PercentComplete", int32(40)},
 		{"SecondsRemaining", int32(180)},
 		{"RecordType", int32(0)}, // Processing
@@ -94,7 +94,7 @@ func TestProgressRecordToPSObject(t *testing.T) {
 	if len(psObj.TypeNames) != 2 {
 		t.Errorf("expected 2 TypeNames, got %d", len(psObj.TypeNames))
 	}
-	if psObj.TypeNames[0] != "System.Management.Automation.ProgressRecord" {
+	if psObj.TypeNames[0] != typeNameProgressRecord {
 		t.Errorf("expected first TypeName to be ProgressRecord, got %q", psObj.TypeNames[0])
 	}
 
@@ -102,7 +102,7 @@ func TestProgressRecordToPSObject(t *testing.T) {
 	if psObj.Properties["ActivityId"] != int32(1) {
 		t.Errorf("ActivityId = %v, want 1", psObj.Properties["ActivityId"])
 	}
-	if psObj.Properties["Activity"] != "Test" {
+	if psObj.Properties["Activity"] != record.Activity {
 		t.Errorf("Activity = %v, want 'Test'", psObj.Properties["Activity"])
 	}
 	if psObj.Properties["RecordType"] != int32(1) { // Completed

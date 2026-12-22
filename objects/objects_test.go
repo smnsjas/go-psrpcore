@@ -1,6 +1,7 @@
 package objects
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -21,6 +22,11 @@ func TestSecureString(t *testing.T) {
 		t.Error("EncryptedBytes returned nil")
 	}
 
+	for _, format := range []string{"%v", "%#v", "%+v", "%x"} {
+		if fmt.Sprintf(format, ss) != "[SecureString]" {
+			t.Errorf("secure value exposed by %s", format)
+		}
+	}
 	// when: decrypting the SecureString
 	decrypted, err := ss.Decrypt()
 
@@ -46,6 +52,9 @@ func TestNewSecureStringFromEncrypted(t *testing.T) {
 	t.Parallel()
 	originalData := []byte{0xDE, 0xAD, 0xBE, 0xEF}
 	ss := NewSecureStringFromEncrypted(originalData)
+	if _, err := ss.Decrypt(); err == nil {
+		t.Fatal("opaque input was treated as locally protected data")
+	}
 
 	encrypted := ss.EncryptedBytes()
 	if string(encrypted) != string(originalData) {
@@ -98,14 +107,7 @@ func TestPowerShellBuilder(t *testing.T) {
 
 	// Test AddParameter
 	ps.AddParameter("Id", 123)
-	//nolint:revive,staticcheck // empty block intended for commentary
-	if len(cmd.Parameters) != 1 {
-		// Warning: we are checking a COPY if we accessed ps.Commands[0] before. Re-fetch.
-		// Wait, ps.Commands[0] returns a struct copy, so 'cmd' above is a copy.
-		// logic: AddParameter modifies slice in 'ps', not 'cmd'.
-	}
 
-	// Re-fetch to check params
 	cmd = ps.Commands[0]
 	if len(cmd.Parameters) != 1 {
 		t.Fatalf("Expected 1 parameter, got %d", len(cmd.Parameters))
@@ -124,24 +126,27 @@ func TestPowerShellBuilder(t *testing.T) {
 }
 
 func TestScriptBlock(t *testing.T) {
+	const script = "Write-Host 'Hello'"
 	t.Parallel()
-	sb := ScriptBlock{Text: "Write-Host 'Hello'"}
-	if sb.String() != "Write-Host 'Hello'" {
+	sb := ScriptBlock{Text: script}
+	if sb.String() != script {
 		t.Errorf("ScriptBlock.String() mismatch: %q", sb.String())
 	}
 }
 
-func TestCommandMetdata(t *testing.T) {
+func TestCommandMetadata(t *testing.T) {
+	const commandName = "Get-Test"
+	const parameterName = "Name"
 	t.Parallel()
 	// Simple struct test
 	cm := CommandMetadata{
-		Name:        "Get-Test",
+		Name:        commandName,
 		CommandType: 8,
 		Parameters: map[string]ParameterMetadata{
-			"Name": {Name: "Name", Type: "System.String"},
+			parameterName: {Name: parameterName, Type: "System.String"},
 		},
 	}
-	if cm.Name != "Get-Test" {
+	if cm.Name != commandName {
 		t.Error("CommandMetadata struct check failed")
 	}
 }

@@ -1,0 +1,192 @@
+package runspace
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"testing/synctest"
+
+	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrpcore/host"
+	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/pipeline"
+)
+
+const (
+	firstNotice       = "first"
+	secondNotice      = "second"
+	interruptedNotice = "interrupted"
+)
+
+type orderedTestHost struct {
+	*host.NullHost
+	calls chan host.MethodID
+}
+
+type notificationTestHost struct {
+	*host.NullHost
+	called  chan string
+	release chan struct{}
+}
+
+func (h notificationTestHost) HandleHostCall(ctx context.Context, call *host.RemoteHostCall) *host.RemoteHostResponse {
+	if call.MethodID != host.MethodIDWriteLine2 {
+		h.called <- "prompt"
+		return nil
+	}
+	line := call.MethodParameters[0].(string)
+	h.called <- line
+	if line == firstNotice {
+		select {
+		case <-h.release:
+		case <-ctx.Done():
+			h.called <- interruptedNotice
+		}
+	}
+	return nil
+}
+
+func TestPipelineNotificationsHonorCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		complete  bool
+		closePool bool
+		want      string
+	}{
+		{name: "normal completion", complete: true, want: secondNotice},
+		{name: "pipeline canceled", want: interruptedNotice},
+		{name: "pool closed after completion", complete: true, closePool: true, want: interruptedNotice},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := notificationTestHost{host.NewNullHost(), make(chan string, 4), make(chan struct{})}
+				release := sync.OnceFunc(func() { close(h.release) })
+				defer release()
+				tr := newMockTransport()
+				pool := New(tr, uuid.New())
+				if err := pool.SetHost(h); err != nil {
+					t.Fatal(err)
+				}
+				pool.ResumeOpened()
+				pl, err := pool.CreatePipeline("Get-Date")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, line := range []string{firstNotice, secondNotice} {
+					queuePipelineCall(t, pool, pl, &host.RemoteHostCall{
+						CallID: voidHostCallID, MethodID: host.MethodIDWriteLine2, MethodParameters: []any{line},
+					})
+				}
+				queuePipelineCall(t, pool, pl, &host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDReadLine})
+				synctest.Wait()
+				assertHostNotification(t, h.called, firstNotice)
+				if tt.complete {
+					pool.dispatchPipelineMessage(messages.NewPipelineState(
+						pool.ID(), pl.ID(), messages.PipelineStateCompleted, []byte(`<I32>4</I32>`),
+					))
+				} else {
+					pl.Cancel()
+				}
+				if tt.closePool {
+					if err := pool.Close(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				release()
+				synctest.Wait()
+				assertHostNotification(t, h.called, tt.want)
+				if len(h.called) != 0 || tr.writeBuf.Len() != 0 {
+					t.Fatal("a canceled callback ran or sent a response")
+				}
+			})
+		})
+	}
+}
+
+func queuePipelineCall(t *testing.T, pool *Pool, pl *pipeline.Pipeline, call *host.RemoteHostCall) {
+	t.Helper()
+	data, err := host.EncodeRemoteHostCall(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pl.HandleMessage(messages.NewPipelineHostCall(pool.ID(), pl.ID(), data)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertHostNotification(t *testing.T, called <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-called:
+		if got != want {
+			t.Fatalf("host notification = %q, want %q", got, want)
+		}
+	default:
+		t.Fatalf("missing host notification %q", want)
+	}
+}
+
+func (h orderedTestHost) HandleHostCall(ctx context.Context, call *host.RemoteHostCall) *host.RemoteHostResponse {
+	h.calls <- call.MethodID
+	if call.MethodID == host.MethodIDReadLine {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+func TestHostCallsShareBoundedQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newMockTransport()
+		pool := New(tr, uuid.New())
+		clientHost := orderedTestHost{host.NewNullHost(), make(chan host.MethodID, DefaultMaxConcurrentHostCalls)}
+		if err := pool.SetHost(clientHost); err != nil {
+			t.Fatal(err)
+		}
+		pool.ResumeOpened()
+		pl, err := pool.CreatePipeline("Get-Date")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocking, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDReadLine})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.dispatchPipelineMessage(messages.NewPipelineHostCall(pool.ID(), pl.ID(), blocking))
+		synctest.Wait()
+		if got := <-clientHost.calls; got != host.MethodIDReadLine {
+			t.Fatalf("first callback = %v", got)
+		}
+
+		notice, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{
+			CallID: voidHostCallID, MethodID: host.MethodIDWriteLine2, MethodParameters: []any{"notice"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := messages.NewRunspaceHostCall(pool.ID(), notice)
+		for range DefaultMaxConcurrentHostCalls - 1 {
+			if _, dispatchErr := pool.dispatchPoolMessage(t.Context(), msg); dispatchErr != nil {
+				t.Fatal(dispatchErr)
+			}
+		}
+		if _, dispatchErr := pool.dispatchPoolMessage(t.Context(), msg); dispatchErr == nil {
+			t.Fatal("runspace callback bypassed the active pipeline's queue occupancy")
+		}
+		if len(clientHost.calls) != 0 {
+			t.Fatal("callbacks executed ahead of a pending prompt")
+		}
+
+		pl.Cancel()
+		synctest.Wait()
+		if got := len(clientHost.calls); got != DefaultMaxConcurrentHostCalls-1 {
+			t.Fatalf("queued callbacks ran %d times after prompt cancellation", got)
+		}
+		if tr.writeBuf.Len() != 0 {
+			t.Fatal("canceled prompt or void callback sent a response")
+		}
+		if err = pool.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

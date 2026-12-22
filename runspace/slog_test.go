@@ -54,7 +54,9 @@ func TestSlogOutput(t *testing.T) {
 	logger := slog.New(handler)
 
 	pool := New(nil, uuid.Nil)
-	pool.SetSlogLogger(logger)
+	if err := pool.SetSlogLogger(logger); err != nil {
+		t.Fatal(err)
+	}
 
 	// Call private logf directly since we are in same package
 	pool.logf("test message %d", 123)

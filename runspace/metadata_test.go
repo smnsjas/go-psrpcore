@@ -1,0 +1,105 @@
+package runspace
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrpcore/fragments"
+	"github.com/smnsjas/go-psrpcore/messages"
+)
+
+func TestGetCommandMetadata(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() {
+		_ = client.Close()
+		_ = server.Close()
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	pool := NewWithContext(ctx, client, uuid.New())
+	pool.ResumeOpened()
+	pool.StartDispatchLoop()
+
+	const pattern = "Get-Pro*"
+	peer := make(chan error, 1)
+	go func() { peer <- emitMetadataReply(ctx, server, pool.ID(), pattern) }()
+
+	results, err := pool.GetCommandMetadata(ctx, []string{pattern})
+	select {
+	case peerErr := <-peer:
+		if peerErr != nil {
+			t.Fatal(peerErr)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("received %d metadata records, want 1", len(results))
+	}
+	cmd := results[0]
+	if cmd.Name != "Get-Process" || cmd.CommandType != 8 || cmd.Parameters["Id"].Type != "System.Int32" {
+		t.Fatalf("unexpected metadata: %+v", cmd)
+	}
+	if active := pool.GetActivePipelineIDs(); len(active) != 0 {
+		t.Fatalf("metadata pipeline remained registered: %v", active)
+	}
+	if err := pool.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, pattern string) error {
+	request, err := readMessage(contextReader{ctx, server}, fragments.NewOrderedAssembler(0))
+	if err != nil {
+		return err
+	}
+	if request.Destination != messages.DestinationServer || request.Type != messages.MessageTypeGetCommandMetadata ||
+		request.RunspaceID != poolID || request.PipelineID == uuid.Nil {
+		return fmt.Errorf("invalid metadata request header: %+v", request)
+	}
+	obj, err := decodeMetadataObject(request.Data)
+	if err != nil {
+		return err
+	}
+	names, ok := psProperty[[]any](obj, "Name")
+	if !ok || len(names) != 1 || names[0] != pattern {
+		return fmt.Errorf("unexpected metadata search patterns: %v", names)
+	}
+	for _, name := range []string{"CommandType", "Namespace", "ArgumentList"} {
+		if _, ok := obj.Get(name); !ok {
+			return fmt.Errorf("metadata request missing %s", name)
+		}
+	}
+
+	count := []byte(`<Obj RefId="0"><MS><I32 N="Count">1</I32></MS></Obj>`)
+	meta := []byte(`<Obj RefId="0"><MS><S N="Name">Get-Process</S>` +
+		`<Obj N="CommandType" RefId="1"><ToString>Cmdlet</ToString><I32>8</I32></Obj>` +
+		`<Obj N="Parameters" RefId="2"><TN RefId="0"><T>System.Collections.Generic.Dictionary</T></TN>` +
+		`<DCT><En><S N="Key">Id</S>` +
+		`<Obj N="Value" RefId="3"><Props><S N="ParameterType">System.Int32</S></Props></Obj>` +
+		`</En></DCT></Obj></MS></Obj>`)
+	return sendPeerMessages(server,
+		messages.NewPipelineOutput(poolID, request.PipelineID, count),
+		messages.NewPipelineOutput(poolID, request.PipelineID, meta),
+		messages.NewPipelineState(poolID, request.PipelineID, messages.PipelineStateCompleted, []byte(`<I32>4</I32>`)),
+	)
+}
+
+func sendPeerMessages(w io.Writer, msgs ...*messages.Message) error {
+	peer := newMockTransport()
+	for _, m := range msgs {
+		if err := peer.queueMessage(m); err != nil {
+			return err
+		}
+	}
+	_, err := peer.readBuf.WriteTo(w)
+	return err
+}

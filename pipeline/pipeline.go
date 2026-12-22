@@ -89,7 +89,8 @@ type Transport interface {
 
 // Pipeline represents a PSRP command execution pipeline.
 type Pipeline struct {
-	mu sync.RWMutex
+	mu       sync.RWMutex
+	streamMu sync.RWMutex
 
 	id         uuid.UUID
 	runspaceID uuid.UUID
@@ -109,8 +110,9 @@ type Pipeline struct {
 	informationCh chan *messages.Message
 
 	// Completion
-	doneCh chan struct{}
-	err    error
+	doneCh          chan struct{}
+	err             error
+	completionHooks []func()
 
 	// Debug logging
 	slogLogger *slog.Logger
@@ -176,6 +178,10 @@ func NewWithContext(
 		cancel:        cancel,
 	}
 	p.channelTimeout.Store(int64(DefaultChannelTimeout))
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() { p.Fail(context.Cause(ctx)) })
+		p.OnDone(func() { stop() })
+	}
 	return p
 }
 
@@ -248,92 +254,41 @@ func (p *Pipeline) SkipInvokeSend() {
 	p.skipInvokeSend = true
 }
 
-// GetCreatePipelineData generates the CreatePipeline PSRP fragment data.
-// This is used by WSMan transports that need to embed the fragment in Command Arguments.
-// The returned data is the raw PSRP fragment bytes (not base64 encoded).
-func (p *Pipeline) GetCreatePipelineData() ([]byte, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// Serialize the PowerShell object to CLIXML
+// CreateMessage serializes the command definition for an external transport.
+func (p *Pipeline) CreateMessage() (*messages.Message, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	serializer := serialization.NewSerializer()
 	defer serializer.Close()
 	cmdData, err := serializer.SerializeRaw(p.powerShell)
 	if err != nil {
 		return nil, fmt.Errorf("serialize command: %w", err)
 	}
-
-	// Create CREATE_PIPELINE message
-	msg := messages.NewCreatePipeline(p.runspaceID, p.id, cmdData)
-
-	// Encode message to bytes
-	encoded, err := msg.Encode()
-	if err != nil {
-		return nil, fmt.Errorf("encode message: %w", err)
-	}
-
-	// Fragment the encoded message using 300KB max size (optimized for 500KB WSMan envelope)
-	fragmenter := fragments.NewFragmenter(307200)
-	frags, err := fragmenter.Fragment(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("fragment message: %w", err)
-	}
-	if len(frags) == 0 {
-		return nil, fmt.Errorf("no fragments generated")
-	}
-
-	// Encode all fragments into a single byte slice
-	var result []byte
-	for _, f := range frags {
-		encoded, err := f.Encode()
-		if err != nil {
-			return nil, fmt.Errorf("encode fragment: %w", err)
-		}
-		result = append(result, encoded...)
-	}
-
-	return result, nil
+	return messages.NewCreatePipeline(p.runspaceID, p.id, cmdData), nil
 }
 
-// GetCreatePipelineDataWithID generates the CreatePipeline PSRP fragment data with a specific starting object ID.
-// This allows synchronizing the object ID with the session's sequence.
-// The provided startObjectID will be incremented before use (ID = startObjectID + 1).
-// So to use ID 3, pass startObjectID = 2.
-func (p *Pipeline) GetCreatePipelineDataWithID(startObjectID uint64) ([]byte, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// GetCreatePipelineData generates standalone CREATE_PIPELINE fragment bytes.
+// Use the pool's allocator when the command is part of a runspace pool.
+func (p *Pipeline) GetCreatePipelineData() ([]byte, error) {
+	return p.GetCreatePipelineDataWithID(1)
+}
 
-	// Serialize the PowerShell object to CLIXML
-	serializer := serialization.NewSerializer()
-	defer serializer.Close()
-	cmdData, err := serializer.SerializeRaw(p.powerShell)
+// GetCreatePipelineDataWithID generates standalone CREATE_PIPELINE fragment
+// bytes using objectID. Use the pool's allocator for pool-wide uniqueness.
+func (p *Pipeline) GetCreatePipelineDataWithID(objectID uint64) ([]byte, error) {
+	msg, err := p.CreateMessage()
 	if err != nil {
-		return nil, fmt.Errorf("serialize command: %w", err)
+		return nil, err
 	}
-
-	// Create CREATE_PIPELINE message
-	msg := messages.NewCreatePipeline(p.runspaceID, p.id, cmdData)
-
-	// Encode message to bytes
 	encoded, err := msg.Encode()
 	if err != nil {
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
-
-	// Fragment the encoded message using 32KB max size (standard PSRP)
-	// Use explicit startObjectID.
-	// Note: Fragmenter increments ID before usage (f.objectID++), so we must initialize with startObjectID-1
-	// to ensure the first fragment actually uses startObjectID.
-	fragmenter := fragments.NewFragmenterWithID(32768, startObjectID-1)
+	fragmenter := fragments.NewFragmenterWithID(fragments.HeaderSize+fragments.MaxBlobSize, objectID-1)
 	frags, err := fragmenter.Fragment(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("fragment message: %w", err)
 	}
-	if len(frags) == 0 {
-		return nil, fmt.Errorf("no fragments generated")
-	}
-
-	// Encode all fragments into a single byte slice
 	var result []byte
 	for _, f := range frags {
 		encoded, err := f.Encode()
@@ -342,7 +297,6 @@ func (p *Pipeline) GetCreatePipelineDataWithID(startObjectID uint64) ([]byte, er
 		}
 		result = append(result, encoded...)
 	}
-
 	return result, nil
 }
 
@@ -426,7 +380,24 @@ func (p *Pipeline) State() State {
 // Cancel cancels the pipeline execution locally.
 // This does not send a stop signal to the server.
 func (p *Pipeline) Cancel() {
-	p.cancel()
+	p.Fail(context.Canceled)
+}
+
+// Context is canceled when the pipeline reaches a terminal state.
+func (p *Pipeline) Context() context.Context { return p.ctx }
+
+// OnDone registers a callback that runs during terminal cleanup, before Wait
+// returns. If the pipeline is already terminal, fn is called immediately.
+// The callback must return promptly and must not wait on Done.
+func (p *Pipeline) OnDone(fn func()) {
+	p.mu.Lock()
+	if !isTerminal(p.state) {
+		p.completionHooks = append(p.completionHooks, fn)
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	fn()
 }
 
 // Invoke starts the pipeline execution.
@@ -447,22 +418,14 @@ func (p *Pipeline) Invoke(ctx context.Context) error {
 		return nil
 	}
 
-	// Create CREATE_PIPELINE message
-	// Serialize the PowerShell object to CLIXML
-	serializer := serialization.NewSerializer()
-	defer serializer.Close()
-	// Use Unsafe variant because we immediately consume the data in NewCreatePipeline -> SendMessage
-	// which copies it into the message buffer before this function returns (and serializer closes).
-	cmdData, err := serializer.SerializeRawUnsafe(p.powerShell)
-	if err != nil {
-		p.transition(StateFailed, err)
-		return fmt.Errorf("serialize command: %w", err)
+	msg, err := p.CreateMessage()
+	if err == nil {
+		err = p.sendMessage(ctx, msg)
 	}
-
-	msg := messages.NewCreatePipeline(p.runspaceID, p.id, cmdData)
-	if err := p.transport.SendMessage(ctx, msg); err != nil {
-		p.transition(StateFailed, err)
-		return fmt.Errorf("send create pipeline: %w", err)
+	if err != nil {
+		err = fmt.Errorf("start pipeline: %w", err)
+		p.Fail(err)
+		return err
 	}
 
 	return nil
@@ -474,14 +437,15 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	p.logInfo("Stop called")
 	p.mu.Lock()
 	if p.state != StateRunning {
+		state := p.state
 		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot stop pipeline that is not running (state=%s)", ErrInvalidState, p.state)
+		return fmt.Errorf("%w: cannot stop pipeline that is not running (state=%s)", ErrInvalidState, state)
 	}
 	p.state = StateStopping
 	p.mu.Unlock()
 
 	msg := messages.NewSignal(p.runspaceID, p.id)
-	if err := p.transport.SendMessage(ctx, msg); err != nil {
+	if err := p.sendMessage(ctx, msg); err != nil {
 		return fmt.Errorf("send signal: %w", err)
 	}
 
@@ -493,21 +457,22 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 func (p *Pipeline) SendInput(ctx context.Context, data interface{}) error {
 	p.mu.Lock()
 	if p.state != StateRunning {
+		state := p.state
 		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot send input to pipeline that is not running (state=%s)", ErrInvalidState, p.state)
+		return fmt.Errorf("%w: cannot send input to pipeline that is not running (state=%s)", ErrInvalidState, state)
 	}
 	p.mu.Unlock()
 
 	serializer := serialization.NewSerializer()
 	defer serializer.Close()
-	// Use Unsafe variant as data is copied in NewPipelineInput -> SendMessage
-	xmlData, err := serializer.SerializeRawUnsafe(data)
+	// A transport may retain the message beyond this call.
+	xmlData, err := serializer.SerializeRaw(data)
 	if err != nil {
 		return fmt.Errorf("serialize input: %w", err)
 	}
 
 	msg := messages.NewPipelineInput(p.runspaceID, p.id, xmlData)
-	if err := p.transport.SendMessage(ctx, msg); err != nil {
+	if err := p.sendMessage(ctx, msg); err != nil {
 		return fmt.Errorf("send pipeline input: %w", err)
 	}
 
@@ -530,8 +495,9 @@ func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) erro
 
 	p.mu.Lock()
 	if p.state != StateRunning {
+		state := p.state
 		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot send input to pipeline that is not running (state=%s)", ErrInvalidState, p.state)
+		return fmt.Errorf("%w: cannot send input to pipeline that is not running (state=%s)", ErrInvalidState, state)
 	}
 	p.mu.Unlock()
 
@@ -548,7 +514,9 @@ func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) erro
 		msgs = append(msgs, messages.NewPipelineInput(p.runspaceID, p.id, xmlData))
 	}
 
-	if err := p.transport.SendMessages(ctx, msgs); err != nil {
+	sendCtx, cancel := p.operationContext(ctx)
+	defer cancel()
+	if err := p.transport.SendMessages(sendCtx, msgs); err != nil {
 		return fmt.Errorf("send pipeline input batch: %w", err)
 	}
 
@@ -560,14 +528,15 @@ func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) erro
 func (p *Pipeline) CloseInput(ctx context.Context) error {
 	p.mu.Lock()
 	if p.state != StateRunning {
+		state := p.state
 		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot close input of pipeline that is not running (state=%s)", ErrInvalidState, p.state)
+		return fmt.Errorf("%w: cannot close input of pipeline that is not running (state=%s)", ErrInvalidState, state)
 	}
 	p.mu.Unlock()
 
 	// Send END_OF_PIPELINE_INPUT message (MS-PSRP 2.2.2.18)
 	msg := messages.NewEndOfPipelineInput(p.runspaceID, p.id)
-	if err := p.transport.SendMessage(ctx, msg); err != nil {
+	if err := p.sendMessage(ctx, msg); err != nil {
 		return fmt.Errorf("send end of pipeline input: %w", err)
 	}
 
@@ -623,12 +592,36 @@ func (p *Pipeline) Done() <-chan struct{} {
 	return p.doneCh
 }
 
+func (p *Pipeline) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	sendCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.ctx, cancel)
+	if p.ctx.Err() != nil {
+		cancel()
+	}
+	return sendCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (p *Pipeline) sendMessage(ctx context.Context, msg *messages.Message) error {
+	sendCtx, cancel := p.operationContext(ctx)
+	defer cancel()
+	return p.transport.SendMessage(sendCtx, msg)
+}
+
 // sendToChannel sends a message to the specified channel with timeout-based back-pressure.
 func (p *Pipeline) sendToChannel(
 	ch chan *messages.Message,
 	msg *messages.Message,
 	name string,
 ) error {
+	p.streamMu.RLock()
+	defer p.streamMu.RUnlock()
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+
 	// Try immediate send first (fast path)
 	select {
 	case ch <- msg:
@@ -662,50 +655,10 @@ func (p *Pipeline) sendToChannel(
 func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 	switch msg.Type {
 	case messages.MessageTypePipelineOutput:
-		// Try immediate send first (fast path)
-		select {
-		case p.outputCh <- msg:
-			return nil
-		default:
-		}
-
-		// Buffer full - block with timeout for back-pressure
-		timeout := time.Duration(p.channelTimeout.Load())
-
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case p.outputCh <- msg:
-			return nil
-		case <-timer.C:
-			return fmt.Errorf("%w: output channel timeout after %v", ErrBufferFull, timeout)
-		case <-p.ctx.Done():
-			return p.ctx.Err()
-		}
+		return p.sendToChannel(p.outputCh, msg, "output")
 
 	case messages.MessageTypeErrorRecord:
-		// Try immediate send first (fast path)
-		select {
-		case p.errorCh <- msg:
-			return nil
-		default:
-		}
-
-		// Buffer full - block with timeout for back-pressure
-		timeout := time.Duration(p.channelTimeout.Load())
-
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case p.errorCh <- msg:
-			return nil
-		case <-timer.C:
-			return fmt.Errorf("%w: error channel timeout after %v", ErrBufferFull, timeout)
-		case <-p.ctx.Done():
-			return p.ctx.Err()
-		}
+		return p.sendToChannel(p.errorCh, msg, "error")
 
 	case messages.MessageTypeWarningRecord:
 		return p.sendToChannel(p.warningCh, msg, "warning")
@@ -724,9 +677,14 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 
 	case messages.MessageTypePipelineState:
 		deser := serialization.NewDeserializer()
+		defer deser.Close()
 		objs, err := deser.Deserialize(msg.Data)
-		if err != nil || len(objs) == 0 {
-			p.transition(StateFailed, fmt.Errorf("parse pipeline state: %w", err))
+		if err != nil {
+			p.Fail(fmt.Errorf("parse pipeline state: %w", err))
+			return nil
+		}
+		if len(objs) != 1 {
+			p.Fail(fmt.Errorf("parse pipeline state: expected one CLIXML object, got %d", len(objs)))
 			return nil
 		}
 
@@ -757,8 +715,7 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 				}
 			}
 			if !found {
-				// Fallback to Completed
-				p.transition(StateCompleted, nil)
+				p.Fail(errors.New("parse pipeline state: missing PipelineState"))
 				return nil
 			}
 			// Extract exception info if present
@@ -768,25 +725,18 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 				exception = exc
 			}
 		default:
-			// Unknown type, fallback to Completed
-			p.transition(StateCompleted, nil)
+			p.Fail(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v))
 			return nil
 		}
 
 		// MS-PSRP Section 2.2.3.9 - PSInvocationState enum values
 		switch stateVal {
 		case 0: // NotStarted
-			p.mu.Lock()
-			p.state = StateNotStarted
-			p.mu.Unlock()
+			p.transition(StateNotStarted, nil)
 		case 1: // Running
-			p.mu.Lock()
-			p.state = StateRunning
-			p.mu.Unlock()
+			p.transition(StateRunning, nil)
 		case 2: // Stopping
-			p.mu.Lock()
-			p.state = StateStopping
-			p.mu.Unlock()
+			p.transition(StateStopping, nil)
 		case 3: // Stopped
 			p.transition(StateStopped, nil)
 		case 4: // Completed
@@ -799,6 +749,8 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 			p.transition(StateFailed, errors.New(errMsg))
 		case 6: // Disconnected
 			p.transition(StateDisconnected, nil)
+		default:
+			p.Fail(fmt.Errorf("parse pipeline state: unknown state %d", stateVal))
 		}
 
 	case messages.MessageTypePipelineHostCall:
@@ -841,40 +793,44 @@ func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) er
 	return nil
 }
 
+func isTerminal(state State) bool {
+	return state == StateCompleted || state == StateFailed || state == StateStopped || state == StateDisconnected
+}
+
 // transition updates the state and signals completion if needed.
 func (p *Pipeline) transition(newState State, err error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.state == newState {
+	if p.state == newState || isTerminal(p.state) {
+		p.mu.Unlock()
 		return
 	}
-
-	// If already in a terminal state, do not allow further transitions
-	if p.state == StateCompleted || p.state == StateFailed || p.state == StateStopped || p.state == StateDisconnected {
-		return
-	}
-
 	p.state = newState
 	p.err = err
-
-	// Terminal states: close channels and cancel context
-	if newState == StateCompleted || newState == StateFailed || newState == StateStopped || newState == StateDisconnected {
-		select {
-		case <-p.doneCh:
-			// Already closed
-		default:
-			close(p.doneCh)
-			close(p.outputCh)
-			close(p.errorCh)
-			close(p.warningCh)
-			close(p.verboseCh)
-			close(p.debugCh)
-			close(p.progressCh)
-			close(p.informationCh)
-			p.cancel()
-		}
+	if !isTerminal(newState) {
+		p.mu.Unlock()
+		return
 	}
+	hooks := p.completionHooks
+	p.completionHooks = nil
+	p.cancel()
+	p.mu.Unlock()
+
+	// Cancellation releases any delivery waiting for buffer space. Serialize
+	// channel closure with delivery so racing cancellation cannot panic.
+	p.streamMu.Lock()
+	close(p.outputCh)
+	close(p.errorCh)
+	close(p.warningCh)
+	close(p.verboseCh)
+	close(p.debugCh)
+	close(p.progressCh)
+	close(p.informationCh)
+	p.streamMu.Unlock()
+
+	for _, fn := range hooks {
+		fn()
+	}
+	close(p.doneCh)
 }
 
 // Fail transitions the pipeline to StateFailed with the given error.

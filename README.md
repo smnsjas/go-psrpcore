@@ -8,6 +8,8 @@
 
 Pure Go implementation of the PowerShell Remoting Protocol (PSRP).
 
+Build and test with Go 1.27.5. This is the only supported toolchain.
+
 ## Overview
 
 <!-- markdownlint-disable MD013 -->
@@ -163,7 +165,7 @@ See [docs/README.md](docs/README.md) for the full index.
 
 ## Logging
 
- This library supports structured logging via Go's `log/slog` package (Go 1.21+).
+This library supports structured logging via Go's `log/slog` package.
 
 ### Environment Variables
 

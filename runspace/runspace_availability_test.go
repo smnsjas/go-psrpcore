@@ -95,11 +95,6 @@ func TestRunspaceAvailabilityMessage(t *testing.T) {
 	pool.state = StateOpened
 	pool.mu.Unlock()
 
-	// Start dispatch loop
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go pool.dispatchLoop(ctx)
-
 	// Queue RUNSPACE_AVAILABILITY message
 	availData := []byte(`<?xml version="1.0" encoding="utf-8"?>
 <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">
@@ -117,6 +112,11 @@ func TestRunspaceAvailabilityMessage(t *testing.T) {
 	if err := transport.queueMessage(msg); err != nil {
 		t.Fatalf("queue message failed: %v", err)
 	}
+
+	// Start dispatch loop
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pool.dispatchLoop(ctx)
 
 	// wait for update
 	// We can check AvailableRunspaces() periodically

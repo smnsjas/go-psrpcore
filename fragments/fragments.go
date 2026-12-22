@@ -61,12 +61,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"slices"
 	"sync"
 )
 
 // HeaderSize is the fragment header size in bytes.
 const HeaderSize = 21
+
+// MaxBlobSize is the maximum fragment payload size permitted by MS-PSRP.
+const MaxBlobSize = 32768
 
 // Flag bits for fragment headers.
 // MS-PSRP Section 2.2.4 defines only two flags: Start (S) and End (E).
@@ -91,14 +96,15 @@ type Fragment struct {
 	Start      bool
 	End        bool
 	Data       []byte
+	buffer     *[]byte
 }
 
 // Encode serializes the fragment to bytes.
 // All multi-byte fields use big-endian per MS-PSRP Section 2.2.4.
 func (f *Fragment) Encode() ([]byte, error) {
-	if uint64(len(f.Data)) > math.MaxUint32 {
+	if len(f.Data) > MaxBlobSize {
 		return nil, fmt.Errorf("fragment data too large: %d bytes exceeds maximum of %d",
-			len(f.Data), uint64(math.MaxUint32))
+			len(f.Data), MaxBlobSize)
 	}
 
 	buf := make([]byte, HeaderSize+len(f.Data))
@@ -125,16 +131,11 @@ func (f *Fragment) Encode() ([]byte, error) {
 	return buf, nil
 }
 
-// fragmentDataPool reuses byte slices for fragment data to reduce allocations.
-// The pool stores value types (slices) rather than pointers because:
-//  1. Fragment data is typically small (<4KB) where value storage overhead is minimal
-//  2. The SA6002 linter warning is suppressed in Release() - benchmarking shows
-//     this approach is efficient for our typical fragment sizes
-//  3. Fragments larger than the initial 4KB capacity allocate fresh buffers but
-//     are still returned to the pool for reuse
+// fragmentDataPool reuses buffers up to MaxBlobSize.
 var fragmentDataPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, 0, 4096) // Common size for PSRP fragments
+	New: func() any {
+		buffer := make([]byte, 0, 4096)
+		return &buffer
 	},
 }
 
@@ -144,51 +145,72 @@ func Decode(data []byte) (*Fragment, error) {
 	if len(data) < HeaderSize {
 		return nil, ErrInvalidFragment
 	}
-
-	f := &Fragment{
-		// ObjectID (8 bytes, big-endian) - MS-PSRP 2.2.4
-		ObjectID: binary.BigEndian.Uint64(data[0:8]),
+	f, size, err := decodeHeader(data[:HeaderSize])
+	if err != nil {
+		return nil, err
 	}
-	f.FragmentID = binary.BigEndian.Uint64(data[8:16])
-
-	flags := data[16]
-	f.Start = (flags & FlagStart) != 0
-	f.End = (flags & FlagEnd) != 0
-
-	// BlobLength (4 bytes, big-endian) - MS-PSRP 2.2.4
-	blobLen := binary.BigEndian.Uint32(data[17:21])
-	if len(data) < HeaderSize+int(blobLen) {
+	if len(data)-HeaderSize < size {
 		return nil, ErrInvalidFragment
 	}
-
-	// Get pooled buffer
-	buf := fragmentDataPool.Get().([]byte)
-	if cap(buf) < int(blobLen) {
-		// Need larger buffer if pool buffer is too small
-		buf = make([]byte, blobLen)
-	} else {
-		buf = buf[:blobLen]
-	}
-
-	copy(buf, data[21:21+blobLen])
-	f.Data = buf
-
+	f.allocateBuffer(size)
+	copy(f.Data, data[HeaderSize:HeaderSize+size])
 	return f, nil
 }
 
-// Release returns the fragment's data buffer to the pool.
-// Use this when the fragment is no longer needed.
-func (f *Fragment) Release() {
-	if f.Data != nil {
-		// Only pool buffers that aren't too massive to avoid hoarding memory
-		// and ensure they are somewhat standard size.
-		// For now, we pool everything that fits the initial capacity or larger,
-		// but typically we might want to discard very large ones.
-		// The roadmap suggested simple pooling.
-		//lint:ignore SA6002 overhead of pointer pool is higher than value pool for small slices here
-		fragmentDataPool.Put(f.Data)
-		f.Data = nil
+// Read reads one fragment from a stream. EOF means the stream ended before the
+// next fragment. UnexpectedEOF means it ended during the fragment.
+func Read(r io.Reader) (*Fragment, error) {
+	var header [HeaderSize]byte
+	if n, err := io.ReadFull(r, header[:]); err != nil {
+		if n > 0 && !errors.Is(err, io.ErrUnexpectedEOF) {
+			err = errors.Join(io.ErrUnexpectedEOF, err)
+		}
+		return nil, fmt.Errorf("read fragment header: %w", err)
 	}
+	f, size, err := decodeHeader(header[:])
+	if err != nil {
+		return nil, err
+	}
+	f.allocateBuffer(size)
+	if _, err := io.ReadFull(r, f.Data); err != nil {
+		f.Release()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			err = errors.Join(io.ErrUnexpectedEOF, err)
+		}
+		return nil, fmt.Errorf("read fragment data: %w", err)
+	}
+	return f, nil
+}
+
+func decodeHeader(header []byte) (*Fragment, int, error) {
+	size := binary.BigEndian.Uint32(header[17:21])
+	if size > MaxBlobSize {
+		return nil, 0, fmt.Errorf("%w: blob length %d exceeds maximum of %d", ErrInvalidFragment, size, MaxBlobSize)
+	}
+	flags := header[16]
+	return &Fragment{
+		ObjectID:   binary.BigEndian.Uint64(header[0:8]),
+		FragmentID: binary.BigEndian.Uint64(header[8:16]),
+		Start:      flags&FlagStart != 0,
+		End:        flags&FlagEnd != 0,
+	}, int(size), nil
+}
+
+func (f *Fragment) allocateBuffer(size int) {
+	f.buffer = fragmentDataPool.Get().(*[]byte)
+	if cap(*f.buffer) < size {
+		*f.buffer = make([]byte, size)
+	}
+	f.Data = (*f.buffer)[:size]
+}
+
+// Release returns a buffer acquired by Decode or Read to the pool.
+func (f *Fragment) Release() {
+	if f.buffer != nil {
+		fragmentDataPool.Put(f.buffer)
+		f.buffer = nil
+	}
+	f.Data = nil
 }
 
 // Fragmenter splits messages into fragments.
@@ -228,13 +250,18 @@ func (f *Fragmenter) SetObjectID(id uint64) {
 
 // Fragment splits data into one or more fragments.
 func (f *Fragmenter) Fragment(data []byte) ([]*Fragment, error) {
+	if f.objectID == math.MaxUint64 {
+		return nil, errors.New("fragment object ID exhausted")
+	}
 	f.objectID++
 	objectID := f.objectID
 
 	maxPayload := f.maxSize - HeaderSize
 	if maxPayload <= 0 {
-		maxPayload = len(data)
+		maxPayload = MaxBlobSize
 	}
+
+	maxPayload = min(maxPayload, MaxBlobSize)
 
 	// Pre-allocate slice to reduce reallocations
 	numFragments := (len(data) + maxPayload - 1) / maxPayload
@@ -277,105 +304,120 @@ func (f *Fragmenter) Fragment(data []byte) ([]*Fragment, error) {
 	return fragments, nil
 }
 
-// Assembler reassembles fragments into complete messages.
+// ObjectID returns the last assigned object ID.
+func (f *Fragmenter) ObjectID() uint64 { return f.objectID }
+
+// Assembler reassembles fragments into complete messages. A reader owns its
+// assembler and calls Add sequentially.
 type Assembler struct {
 	pending            map[uint64]*pendingMessage
-	maxPendingMessages int // Maximum number of pending messages (DoS protection)
-	maxFragmentsPerMsg int // Maximum fragments per message (DoS protection)
+	maxPendingMessages int
+	maxFragmentsPerMsg int
+	maxBytes           int
+	pendingBytes       int
+	ordered            bool
 }
 
 type pendingMessage struct {
-	fragments map[uint64][]byte
-	total     int
-	received  int
+	fragments    map[uint64][]byte
+	total        uint64
+	lastReceived uint64
+	bytes        int
 }
 
 const (
-	// DefaultMaxPendingMessages is the default limit for concurrent pending messages
+	// DefaultMaxPendingMessages limits the number of unfinished objects.
 	DefaultMaxPendingMessages = 1000
-	// DefaultMaxFragmentsPerMsg is the default limit for fragments per message
+	// DefaultMaxFragmentsPerMsg limits fragment metadata for an object.
 	DefaultMaxFragmentsPerMsg = 10000
+	// DefaultMaxReassembledBytes bounds assembled and pending payload bytes per reader.
+	DefaultMaxReassembledBytes = 64 << 20
 )
 
-// NewAssembler creates a new Assembler with default limits.
+// NewAssembler creates an Assembler that can accept out-of-order fragments.
 func NewAssembler() *Assembler {
-	return &Assembler{
-		pending:            make(map[uint64]*pendingMessage),
-		maxPendingMessages: DefaultMaxPendingMessages,
-		maxFragmentsPerMsg: DefaultMaxFragmentsPerMsg,
-	}
+	return NewAssemblerWithLimits(DefaultMaxPendingMessages, DefaultMaxFragmentsPerMsg)
 }
 
-// NewAssemblerWithLimits creates a new Assembler with custom limits.
+// NewAssemblerWithLimits creates an Assembler with custom object and fragment counts.
 func NewAssemblerWithLimits(maxPending, maxFragments int) *Assembler {
 	return &Assembler{
 		pending:            make(map[uint64]*pendingMessage),
 		maxPendingMessages: maxPending,
 		maxFragmentsPerMsg: maxFragments,
+		maxBytes:           DefaultMaxReassembledBytes,
 	}
 }
 
-// Add adds a fragment and returns true if the message is complete.
-// If complete, the assembled message data is returned and the message is removed from pending.
+// NewOrderedAssembler creates an assembler for an ordered transport. It permits
+// interleaved objects and requires sequential fragment IDs within each object.
+// A nonpositive maxBytes selects DefaultMaxReassembledBytes.
+func NewOrderedAssembler(maxBytes int) *Assembler {
+	a := NewAssembler()
+	a.ordered = true
+	if maxBytes > 0 {
+		a.maxBytes = maxBytes
+	}
+	return a
+}
+
+// Pending reports how many objects still need fragments.
+func (a *Assembler) Pending() int { return len(a.pending) }
+
+// Add adds a fragment and returns the assembled data when it becomes complete.
+// The caller may release or reuse the fragment buffer as soon as Add returns.
 func (a *Assembler) Add(f *Fragment) (complete bool, data []byte, err error) {
-	pm, exists := a.pending[f.ObjectID]
-	if !exists {
-		// DoS protection: limit concurrent pending messages
+	if f.ObjectID == 0 || f.Start != (f.FragmentID == 0) || len(f.Data) > MaxBlobSize {
+		return false, nil, ErrInvalidFragment
+	}
+	pm := a.pending[f.ObjectID]
+	if pm != nil {
+		if _, dup := pm.fragments[f.FragmentID]; dup {
+			return false, nil, ErrDuplicateFragment
+		}
+	}
+	if a.ordered && ((!f.Start && pm == nil) || (pm != nil && f.FragmentID != uint64(len(pm.fragments)))) {
+		return false, nil, fmt.Errorf("%w: unexpected fragment %d for object %d",
+			ErrInvalidFragment, f.FragmentID, f.ObjectID)
+	}
+	if a.maxFragmentsPerMsg <= 0 || f.FragmentID >= uint64(a.maxFragmentsPerMsg) {
+		return false, nil, fmt.Errorf("too many fragments for object %d", f.ObjectID)
+	}
+	if len(f.Data) > a.maxBytes-a.pendingBytes {
+		return false, nil, fmt.Errorf("%w: pending payload exceeds %d bytes", ErrInvalidFragment, a.maxBytes)
+	}
+	// The common case needs no pending map entry or intermediate copy.
+	if f.Start && f.End {
+		if pm != nil {
+			return false, nil, ErrInvalidFragment
+		}
+		return true, slices.Clone(f.Data), nil
+	}
+	if pm == nil {
 		if len(a.pending) >= a.maxPendingMessages {
 			return false, nil, fmt.Errorf("too many pending messages: %d >= %d", len(a.pending), a.maxPendingMessages)
 		}
-
-		pm = &pendingMessage{
-			fragments: make(map[uint64][]byte),
-			total:     -1,
-		}
+		pm = &pendingMessage{fragments: make(map[uint64][]byte)}
 		a.pending[f.ObjectID] = pm
 	}
-
-	// DoS protection: limit fragments per message
-	if pm.received >= a.maxFragmentsPerMsg {
-		delete(a.pending, f.ObjectID) // Clean up to prevent leak
-		return false, nil, fmt.Errorf(
-			"too many fragments for message %d: %d >= %d", f.ObjectID, pm.received, a.maxFragmentsPerMsg)
+	if (pm.total != 0 && (f.End || f.FragmentID >= pm.total)) || (f.End && f.FragmentID < pm.lastReceived) {
+		return false, nil, fmt.Errorf("%w: invalid ending for object %d", ErrInvalidFragment, f.ObjectID)
 	}
-
-	if _, dup := pm.fragments[f.FragmentID]; dup {
-		return false, nil, ErrDuplicateFragment
-	}
-
-	pm.fragments[f.FragmentID] = f.Data
-	pm.received++
-
+	pm.fragments[f.FragmentID] = slices.Clone(f.Data)
+	pm.lastReceived = max(pm.lastReceived, f.FragmentID)
+	pm.bytes += len(f.Data)
+	a.pendingBytes += len(f.Data)
 	if f.End {
-		if f.FragmentID > uint64(math.MaxInt-1) {
-			return false, nil, fmt.Errorf("fragment ID too large: %d", f.FragmentID)
-		}
-		pm.total = int(f.FragmentID) + 1
+		pm.total = f.FragmentID + 1
 	}
-
-	// Check if complete
-	if pm.total > 0 && pm.received == pm.total {
-
-		// Reassemble in order
-		total := uint64(pm.total) // #nosec G115 -- pm.total derived safely from positive FragmentID
-
-		// Calculate total size to pre-allocate buffer
-		var totalSize int
-		for i := uint64(0); i < total; i++ {
-			totalSize += len(pm.fragments[i])
-		}
-
-		result := make([]byte, 0, totalSize)
-		for i := uint64(0); i < total; i++ {
-			result = append(result, pm.fragments[i]...)
-		}
-
-		// CRITICAL FIX: Delete completed message to prevent memory leak
-		// Duplicate detection is handled by TCP layer in most transports
-		delete(a.pending, f.ObjectID)
-
-		return true, result, nil
+	if pm.total == 0 || uint64(len(pm.fragments)) != pm.total {
+		return false, nil, nil
 	}
-
-	return false, nil, nil
+	result := make([]byte, 0, pm.bytes)
+	for id := uint64(0); id < pm.total; id++ {
+		result = append(result, pm.fragments[id]...)
+	}
+	delete(a.pending, f.ObjectID)
+	a.pendingBytes -= pm.bytes
+	return true, result, nil
 }

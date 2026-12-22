@@ -1017,3 +1017,90 @@ func TestPipeline_SendInputBatch_PreservesOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelTerminatesWithFullOutputAndKeepsFinalResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := NewWithContext(ctx, &mockTransport{}, uuid.New(), "test")
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.SetChannelTimeout(time.Hour)
+	msg := &messages.Message{Type: messages.MessageTypePipelineOutput, PipelineID: p.ID()}
+	for range cap(p.outputCh) {
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := make(chan error, 1)
+	go func() { result <- p.HandleMessage(msg) }()
+	cancel()
+	select {
+	case <-p.Done():
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not complete with full output")
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("output delivery returned %v", err)
+	}
+	for range 2 {
+		if err := p.Wait(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Wait returned %v", err)
+		}
+	}
+	for range p.Output() {
+		// Buffered records remain available after cancellation.
+	}
+	if err := p.HandleMessage(msg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late delivery returned %v", err)
+	}
+}
+
+func TestMalformedPipelineStateFailsPipeline(t *testing.T) {
+	p := New(&mockTransport{}, uuid.New(), "test")
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	msg := &messages.Message{
+		Type:       messages.MessageTypePipelineState,
+		PipelineID: p.ID(),
+		Data:       []byte(`<Obj RefId="0"><MS><I32 N="Other">4</I32></MS></Obj>`),
+	}
+	if err := p.HandleMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); err == nil || p.State() != StateFailed {
+		t.Fatalf("malformed pipeline state gave state=%v, error=%v", p.State(), err)
+	}
+}
+
+func TestPipelineMessagesOwnSerializedBytes(t *testing.T) {
+	tr := &mockTransport{}
+	pl := New(tr, uuid.New(), "Write-Output 'stable-message'")
+	msg, err := pl.CreateMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := string(msg.Data)
+	if err := pl.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer pl.Cancel()
+	if err := pl.SendInput(t.Context(), "input-data"); err != nil {
+		t.Fatal(err)
+	}
+	input := tr.sent[len(tr.sent)-1]
+	inputData := string(input.Data)
+	// Reuse the serializer pool before inspecting either retained message.
+	for range 32 {
+		ser := serialization.NewSerializer()
+		_, err := ser.SerializeRaw("different-content")
+		ser.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(msg.Data) != want || string(input.Data) != inputData {
+		t.Fatal("message retained a pooled serializer buffer")
+	}
+}

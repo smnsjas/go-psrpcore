@@ -368,3 +368,31 @@ func TestAssemblerDoSProtection(t *testing.T) {
 		}
 	})
 }
+
+func TestOrderedAssemblerEnforcesSequenceAndByteLimit(t *testing.T) {
+	a := NewOrderedAssembler(6)
+	add := func(id, seq uint64, start, end bool, data string) (bool, []byte, error) {
+		return a.Add(&Fragment{ObjectID: id, FragmentID: seq, Start: start, End: end, Data: []byte(data)})
+	}
+	if _, _, err := add(1, 2, false, true, "later"); err == nil {
+		t.Fatal("accepted an end fragment without a start")
+	}
+	if complete, _, err := add(1, 0, true, false, "abc"); complete || err != nil {
+		t.Fatalf("first fragment: complete=%v, error=%v", complete, err)
+	}
+	if _, _, err := add(1, 2, false, true, "de"); err == nil {
+		t.Fatal("accepted a gap in the fragment sequence")
+	}
+	if _, _, err := add(2, 0, true, true, "defg"); err == nil {
+		t.Fatal("accepted payload over the aggregate byte limit")
+	}
+	if complete, data, err := add(2, 0, true, true, "def"); !complete || string(data) != "def" || err != nil {
+		t.Fatalf("interleaved object: complete=%v, data=%q, error=%v", complete, data, err)
+	}
+	if complete, data, err := add(1, 1, false, true, "123"); !complete || string(data) != "abc123" || err != nil {
+		t.Fatalf("final fragment: complete=%v, data=%q, error=%v", complete, data, err)
+	}
+	if a.Pending() != 0 {
+		t.Fatal("completed objects still count against the limit")
+	}
+}

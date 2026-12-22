@@ -778,7 +778,10 @@ func (p *Pool) ProcessConnectResponse(data []byte) error {
 		if err != nil {
 			return fmt.Errorf("decode connect response: %w", err)
 		}
-		if msg.Destination != messages.DestinationClient || msg.RunspaceID != p.id || msg.PipelineID != uuid.Nil {
+		// MS-PSRP 3.2.5.4.1.2 sets the server capability RPID to zero.
+		// Also accept servers that echo this pool ID, never an unrelated pool.
+		zeroCapability := msg.Type == messages.MessageTypeSessionCapability && msg.RunspaceID == uuid.Nil
+		if msg.Destination != messages.DestinationClient || (!zeroCapability && msg.RunspaceID != p.id) || msg.PipelineID != uuid.Nil {
 			return fmt.Errorf("%w: invalid connect response destination", ErrProtocolViolation)
 		}
 		if capability == nil && msg.Type != messages.MessageTypeSessionCapability {
@@ -797,6 +800,9 @@ func (p *Pool) ProcessConnectResponse(data []byte) error {
 				return fmt.Errorf("%w: unsupported connect protocol version %q", ErrProtocolViolation, capability.ProtocolVersion)
 			}
 		case messages.MessageTypeRunspacePoolInitData:
+			if ready {
+				return fmt.Errorf("%w: duplicate RUNSPACEPOOL_INIT_DATA", ErrProtocolViolation)
+			}
 			minRunspaces, maxRunspaces, err = parseConnectInitData(msg.Data)
 			if err != nil {
 				return err
@@ -810,7 +816,6 @@ func (p *Pool) ProcessConnectResponse(data []byte) error {
 			if state.State != messages.RunspacePoolStateOpened {
 				return fmt.Errorf("%w: connect returned pool state %d", ErrProtocolViolation, state.State)
 			}
-			ready = true
 		case messages.MessageTypeApplicationPrivate:
 			// Application private data is opaque to the protocol.
 		default:
@@ -838,6 +843,22 @@ func (p *Pool) ProcessConnectResponse(data []byte) error {
 	}
 	p.markOpenedLocked()
 	return nil
+}
+
+// ReceiveApplicationPrivateData completes the shell-level Receive following
+// WSMan Connect (MS-PSRP 4.1.2). The application payload is opaque.
+func (p *Pool) ReceiveApplicationPrivateData(ctx context.Context) ([]byte, error) {
+	if p.State() != StateOpened {
+		return nil, ErrNotOpen
+	}
+	msg, err := p.receiveMessage(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("receive application private data: %w", err)
+	}
+	if msg.Type != messages.MessageTypeApplicationPrivate || msg.Destination != messages.DestinationClient || msg.PipelineID != uuid.Nil || msg.RunspaceID != p.id {
+		return nil, fmt.Errorf("%w: expected application private data for reconnected pool", ErrProtocolViolation)
+	}
+	return msg.Data, nil
 }
 
 func parseConnectInitData(data []byte) (minRunspaces, maxRunspaces int, err error) {

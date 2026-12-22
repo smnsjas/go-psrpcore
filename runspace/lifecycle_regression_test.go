@@ -22,6 +22,9 @@ func TestConnectResponseRequiresCompleteNegotiation(t *testing.T) {
 	}
 	capability := setup(messages.MessageTypeSessionCapability,
 		`<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version><Version N="PSVersion">5.1</Version></MS></Obj>`)
+	capability.RunspaceID = uuid.Nil
+	foreign := *capability
+	foreign.RunspaceID = uuid.New()
 	initData := setup(messages.MessageTypeRunspacePoolInitData,
 		`<Obj RefId="0"><MS><I32 N="MinRunspaces">1</I32><I32 N="MaxRunspaces">4</I32></MS></Obj>`)
 	opened := setup(messages.MessageTypeRunspacePoolState, `<I32>2</I32>`)
@@ -34,7 +37,9 @@ func TestConnectResponseRequiresCompleteNegotiation(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "initialization", msgs: []*messages.Message{capability, initData}},
-		{name: "explicit opened", msgs: []*messages.Message{capability, opened}},
+		{name: "opened without initialization", msgs: []*messages.Message{capability, opened}, wantErr: true},
+		{name: "foreign capability", msgs: []*messages.Message{&foreign, initData}, wantErr: true},
+		{name: "duplicate initialization", msgs: []*messages.Message{capability, initData, initData}, wantErr: true},
 		{name: "empty", wantErr: true},
 		{name: "no capability", msgs: []*messages.Message{broken}, wantErr: true},
 		{name: "no initialization", msgs: []*messages.Message{capability}, wantErr: true},
@@ -225,6 +230,26 @@ func TestCreateXMLRequiresCapability(t *testing.T) {
 		err = pool.Open(t.Context())
 		if (err == nil) != provide || (pool.State() == StateOpened) != provide {
 			t.Fatalf("capability=%v, state=%v, err=%v", provide, pool.State(), err)
+		}
+	}
+}
+
+func TestReattachReceivesApplicationPrivateData(t *testing.T) {
+	for _, kind := range []messages.MessageType{messages.MessageTypeApplicationPrivate, messages.MessageTypeRunspacePoolState} {
+		id := uuid.New()
+		tr := newMockTransport()
+		if err := tr.queueMessage(&messages.Message{Destination: messages.DestinationClient, RunspaceID: id, Type: kind, Data: []byte("<S>opaque</S>")}); err != nil {
+			t.Fatal(err)
+		}
+		pool := New(tr, id)
+		pool.ResumeOpened()
+		data, err := pool.ReceiveApplicationPrivateData(t.Context())
+		if kind == messages.MessageTypeApplicationPrivate {
+			if err != nil || string(data) != "<S>opaque</S>" {
+				t.Fatalf("data=%q, err=%v", data, err)
+			}
+		} else if !errors.Is(err, ErrProtocolViolation) {
+			t.Fatalf("unexpected message succeeded: %v", err)
 		}
 	}
 }

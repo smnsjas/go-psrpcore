@@ -25,6 +25,11 @@ var (
 )
 
 const (
+	// DefaultChannelCapacity is the number of queued records per stream.
+	DefaultChannelCapacity = 100
+	// MaxChannelCapacity bounds the seven channel allocations per pipeline.
+	MaxChannelCapacity = 1 << 16
+
 	// DefaultChannelTimeout is the default timeout for channel send operations when buffer is full.
 	// This provides back-pressure to prevent unbounded memory growth while avoiding deadlocks.
 	DefaultChannelTimeout = 5 * time.Second
@@ -80,7 +85,9 @@ func (s State) String() string {
 }
 
 // Transport defines the interface for sending messages to the server.
-// This is typically implemented by the RunspacePool.
+// This is typically implemented by the RunspacePool. A transport can also
+// implement PipelineChannelCapacity() int to select the capacity of each
+// stream at construction. Values outside 1..MaxChannelCapacity use the default.
 type Transport interface {
 	SendMessage(ctx context.Context, msg *messages.Message) error
 	SendMessages(ctx context.Context, msgs []*messages.Message) error
@@ -159,20 +166,32 @@ func NewWithContext(
 	// Default to true (script) to support arbitrary commands and pipelines
 	ps.AddCommand(command, true)
 
+	return newPipeline(ctx, transport, runspaceID, uuid.New(), StateNotStarted, ps)
+}
+
+func newPipeline(
+	ctx context.Context, transport Transport, runspaceID, id uuid.UUID, state State, ps *objects.PowerShell,
+) *Pipeline {
+	capacity := DefaultChannelCapacity
+	if source, ok := transport.(interface{ PipelineChannelCapacity() int }); ok {
+		if n := source.PipelineChannelCapacity(); n > 0 && n <= MaxChannelCapacity {
+			capacity = n
+		}
+	}
 	pipelineCtx, cancel := context.WithCancel(ctx)
 	p := &Pipeline{
-		id:            uuid.New(),
+		id:            id,
 		runspaceID:    runspaceID,
-		state:         StateNotStarted,
+		state:         state,
 		transport:     transport,
 		powerShell:    ps,
-		outputCh:      make(chan *messages.Message, 100), // Buffered to prevent blocking
-		errorCh:       make(chan *messages.Message, 100),
-		warningCh:     make(chan *messages.Message, 100),
-		verboseCh:     make(chan *messages.Message, 100),
-		debugCh:       make(chan *messages.Message, 100),
-		progressCh:    make(chan *messages.Message, 100),
-		informationCh: make(chan *messages.Message, 100),
+		outputCh:      make(chan *messages.Message, capacity),
+		errorCh:       make(chan *messages.Message, capacity),
+		warningCh:     make(chan *messages.Message, capacity),
+		verboseCh:     make(chan *messages.Message, capacity),
+		debugCh:       make(chan *messages.Message, capacity),
+		progressCh:    make(chan *messages.Message, capacity),
+		informationCh: make(chan *messages.Message, capacity),
 		doneCh:        make(chan struct{}),
 		ctx:           pipelineCtx,
 		cancel:        cancel,
@@ -195,54 +214,13 @@ func New(transport Transport, runspaceID uuid.UUID, command string) *Pipeline {
 // NewWithID creates a new Pipeline with a specific ID attached to the given transport.
 // This is used for recovering disconnected pipelines.
 func NewWithID(transport Transport, runspaceID, pipelineID uuid.UUID) *Pipeline {
-	// Create with empty command since we are just recovering output
-	ps := objects.NewPowerShell()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	p := &Pipeline{
-		id:            pipelineID,
-		runspaceID:    runspaceID,
-		state:         StateRunning, // Assume running or ready to receive
-		transport:     transport,
-		powerShell:    ps,
-		outputCh:      make(chan *messages.Message, 100),
-		errorCh:       make(chan *messages.Message, 100),
-		warningCh:     make(chan *messages.Message, 100),
-		verboseCh:     make(chan *messages.Message, 100),
-		debugCh:       make(chan *messages.Message, 100),
-		progressCh:    make(chan *messages.Message, 100),
-		informationCh: make(chan *messages.Message, 100),
-		doneCh:        make(chan struct{}),
-		ctx:           ctx,
-		cancel:        cancel,
-	}
-	p.channelTimeout.Store(int64(DefaultChannelTimeout))
-	return p
+	return newPipeline(context.Background(), transport, runspaceID, pipelineID, StateRunning, objects.NewPowerShell())
 }
 
 // NewBuilder creates a new Pipeline with an empty command list.
 // Use AddCommand/AddParameter to build the pipeline.
 func NewBuilder(transport Transport, runspaceID uuid.UUID) *Pipeline {
-	ctx, cancel := context.WithCancel(context.Background())
-	p := &Pipeline{
-		id:            uuid.New(),
-		runspaceID:    runspaceID,
-		state:         StateNotStarted,
-		transport:     transport,
-		powerShell:    objects.NewPowerShell(),
-		outputCh:      make(chan *messages.Message, 100),
-		errorCh:       make(chan *messages.Message, 100),
-		warningCh:     make(chan *messages.Message, 100),
-		verboseCh:     make(chan *messages.Message, 100),
-		debugCh:       make(chan *messages.Message, 100),
-		progressCh:    make(chan *messages.Message, 100),
-		informationCh: make(chan *messages.Message, 100),
-		doneCh:        make(chan struct{}),
-		ctx:           ctx,
-		cancel:        cancel,
-	}
-	p.channelTimeout.Store(int64(DefaultChannelTimeout))
-	return p
+	return newPipeline(context.Background(), transport, runspaceID, uuid.New(), StateNotStarted, objects.NewPowerShell())
 }
 
 // SkipInvokeSend prevents Invoke from sending the CreatePipeline message.

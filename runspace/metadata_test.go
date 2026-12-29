@@ -14,6 +14,12 @@ import (
 )
 
 func TestGetCommandMetadata(t *testing.T) {
+	t.Run("default capacity", func(t *testing.T) { testGetCommandMetadata(t, 0) })
+	t.Run("single record", func(t *testing.T) { testGetCommandMetadata(t, 1) })
+}
+
+func testGetCommandMetadata(t *testing.T, capacity int) {
+	t.Helper()
 	client, server := net.Pipe()
 	defer func() {
 		_ = client.Close()
@@ -22,12 +28,15 @@ func TestGetCommandMetadata(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	pool := NewWithContext(ctx, client, uuid.New())
+	if err := pool.SetPipelineChannelCapacity(capacity); err != nil {
+		t.Fatal(err)
+	}
 	pool.ResumeOpened()
 	pool.StartDispatchLoop()
 
 	const pattern = "Get-Pro*"
 	peer := make(chan error, 1)
-	go func() { peer <- emitMetadataReply(ctx, server, pool.ID(), pattern) }()
+	go func() { peer <- emitMetadataReply(ctx, server, pool.ID(), pattern, pool.PipelineChannelCapacity()+1) }()
 
 	results, err := pool.GetCommandMetadata(ctx, []string{pattern})
 	select {
@@ -56,7 +65,7 @@ func TestGetCommandMetadata(t *testing.T) {
 	}
 }
 
-func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, pattern string) error {
+func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, pattern string, perStream int) error {
 	request, err := readMessage(contextReader{ctx, server}, fragments.NewOrderedAssembler(0))
 	if err != nil {
 		return err
@@ -86,11 +95,25 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 		`<DCT><En><S N="Key">Id</S>` +
 		`<Obj N="Value" RefId="3"><Props><S N="ParameterType">System.Int32</S></Props></Obj>` +
 		`</En></DCT></Obj></MS></Obj>`)
-	return sendPeerMessages(server,
+	// Diagnostic records must not stall the dispatcher before the metadata.
+	var reply []*messages.Message
+	for _, kind := range []messages.MessageType{
+		messages.MessageTypeWarningRecord, messages.MessageTypeVerboseRecord, messages.MessageTypeDebugRecord,
+		messages.MessageTypeProgressRecord, messages.MessageTypeInformationRecord,
+	} {
+		for range perStream {
+			reply = append(reply, &messages.Message{
+				Destination: messages.DestinationClient, Type: kind, RunspaceID: poolID,
+				PipelineID: request.PipelineID, Data: []byte(`<S>diagnostic</S>`),
+			})
+		}
+	}
+	reply = append(reply,
 		messages.NewPipelineOutput(poolID, request.PipelineID, count),
 		messages.NewPipelineOutput(poolID, request.PipelineID, meta),
 		messages.NewPipelineState(poolID, request.PipelineID, messages.PipelineStateCompleted, []byte(`<I32>4</I32>`)),
 	)
+	return sendPeerMessages(server, reply...)
 }
 
 func sendPeerMessages(w io.Writer, msgs ...*messages.Message) error {

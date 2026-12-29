@@ -134,6 +134,18 @@ default. An earlier context deadline wins. `CloseRunspace` shares one budget
 across all pipeline closes and the session close. To interrupt a blocked
 write, the underlying writer must support write deadlines.
 
+### Pipeline buffering
+
+Call `pool.SetPipelineChannelCapacity(n)` before opening a pool to change
+the number of records queued per stream for new and recovered pipelines.
+Zero restores 100. Explicit capacities range from 1 to 65,536. The setting
+applies separately to output, errors, warnings, verbose, debug, progress
+and information. Increasing it reserves more memory for every pipeline.
+
+Drain every stream you request. A full stream can delay other commands
+on the same dispatcher until a consumer reads, the pipeline is canceled
+or `Pipeline.SetChannelTimeout` expires (five seconds by default).
+
 ## Use Cases
 
 This library is designed to be composed with transport implementations:

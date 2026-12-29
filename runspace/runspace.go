@@ -193,6 +193,9 @@ type Pool struct {
 	assembler           *fragments.Assembler
 	maxReassembledBytes int
 
+	// Per-stream capacity for pipelines created by this pool.
+	pipelineChannelCapacity int
+
 	// Negotiated capabilities
 	serverProtocolVersion  string
 	serverPSVersion        string
@@ -381,6 +384,31 @@ func (p *Pool) CurrentMessageID() uint64 {
 	p.fragmentMu.Lock()
 	defer p.fragmentMu.Unlock()
 	return p.fragmenter.ObjectID()
+}
+
+// SetPipelineChannelCapacity sets the records buffered per stream for new
+// and recovered pipelines. Call before opening the pool. Zero restores 100.
+func (p *Pool) SetPipelineChannelCapacity(n int) error {
+	if n < 0 || n > pipeline.MaxChannelCapacity {
+		return fmt.Errorf("pipeline channel capacity must be between 0 and %d", pipeline.MaxChannelCapacity)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != StateBeforeOpen || p.dispatchLoopStarted {
+		return ErrInvalidState
+	}
+	p.pipelineChannelCapacity = n
+	return nil
+}
+
+// PipelineChannelCapacity returns the number of records buffered per stream.
+func (p *Pool) PipelineChannelCapacity() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.pipelineChannelCapacity == 0 {
+		return pipeline.DefaultChannelCapacity
+	}
+	return p.pipelineChannelCapacity
 }
 
 // SetMaxReassembledBytes sets the aggregate pool-reader payload limit before opening.

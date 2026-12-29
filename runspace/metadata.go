@@ -69,25 +69,8 @@ func (p *Pool) GetCommandMetadata(ctx context.Context, names []string) (result [
 
 func collectMetadata(ctx context.Context, pl *pipeline.Pipeline) ([]*objects.CommandMetadata, error) {
 	records := metadataRecords{expected: -1}
-	output, errorRecords := pl.Output(), pl.Error()
-	for output != nil || errorRecords != nil {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case _, ok := <-errorRecords:
-			if ok {
-				return nil, fmt.Errorf("server returned an error while collecting command metadata")
-			}
-			errorRecords = nil
-		case msg, ok := <-output:
-			if !ok {
-				output = nil
-				continue
-			}
-			if err := records.add(msg.Data); err != nil {
-				return nil, err
-			}
-		}
+	if err := records.receive(ctx, pl); err != nil {
+		return nil, err
 	}
 	select {
 	case <-ctx.Done():
@@ -110,6 +93,57 @@ func collectMetadata(ctx context.Context, pl *pipeline.Pipeline) ([]*objects.Com
 type metadataRecords struct {
 	expected int
 	results  []*objects.CommandMetadata
+}
+
+// Metadata only returns command descriptions, but the pool dispatcher sends
+// every stream synchronously. Unread diagnostics can prevent it from delivering
+// both the result and the final pipeline state.
+//
+//nolint:gocyclo // A single select drains seven streams and disables each on close.
+func (records *metadataRecords) receive(ctx context.Context, pl *pipeline.Pipeline) error {
+	output, errorRecords := pl.Output(), pl.Error()
+	warnings, verbose, debug := pl.Warning(), pl.Verbose(), pl.Debug()
+	progress, information := pl.Progress(), pl.Information()
+	for output != nil || errorRecords != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case _, ok := <-errorRecords:
+			if ok {
+				return fmt.Errorf("server returned an error while collecting command metadata")
+			}
+			errorRecords = nil
+		case msg, ok := <-output:
+			if !ok {
+				output = nil
+				continue
+			}
+			if err := records.add(msg.Data); err != nil {
+				return err
+			}
+		case _, ok := <-warnings:
+			if !ok {
+				warnings = nil
+			}
+		case _, ok := <-verbose:
+			if !ok {
+				verbose = nil
+			}
+		case _, ok := <-debug:
+			if !ok {
+				debug = nil
+			}
+		case _, ok := <-progress:
+			if !ok {
+				progress = nil
+			}
+		case _, ok := <-information:
+			if !ok {
+				information = nil
+			}
+		}
+	}
+	return nil
 }
 
 func (records *metadataRecords) add(data []byte) error {

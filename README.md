@@ -120,6 +120,20 @@ during execution so their buffers cannot fill. See
   [session guide](docs/session-key-implementation-guide.md) before sending
   credentials.
 
+### Transport deadlines
+
+Give `Pool.Open` and `Pool.Connect` a context for the handshake. The
+out-of-process adapter supports cancellation while waiting for a fragment
+header or body. `Pool.Connect` uses the caller's deadline and falls back to
+30 seconds when the context has none. A quiet, open session can keep
+waiting for data. Use `Adapter.ReadContext` to cancel a single read.
+
+Use `adapter.SetAckTimeout(d)` to change how long acknowledged data and
+control requests may take. A nonpositive value restores the five-second
+default. An earlier context deadline wins. `CloseRunspace` shares one budget
+across all pipeline closes and the session close. To interrupt a blocked
+write, the underlying writer must support write deadlines.
+
 ## Use Cases
 
 This library is designed to be composed with transport implementations:

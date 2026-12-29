@@ -573,7 +573,8 @@ func (p *Pool) Open(ctx context.Context) (err error) {
 	return nil
 }
 
-// Connect connects to an existing runspace pool (Reconnection).
+// Connect reconnects to an existing runspace pool. The handshake uses the
+// caller's deadline, or a 30-second timeout if ctx has no deadline.
 func (p *Pool) Connect(ctx context.Context) (err error) {
 	p.mu.Lock()
 	if p.state != StateBeforeOpen {
@@ -583,8 +584,11 @@ func (p *Pool) Connect(ctx context.Context) (err error) {
 	p.setState(StateConnecting)
 	p.mu.Unlock()
 
-	ctx, timeout := context.WithTimeout(ctx, 30*time.Second)
-	defer timeout()
+	if _, ok := ctx.Deadline(); !ok {
+		var timeout context.CancelFunc
+		ctx, timeout = context.WithTimeout(ctx, 30*time.Second)
+		defer timeout()
+	}
 	ctx, cancel := p.operationContext(ctx)
 	defer cancel()
 	defer func() {

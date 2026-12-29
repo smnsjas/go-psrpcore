@@ -15,7 +15,7 @@ const (
 	maxPendingBytes    = 4 << 20
 	pendingPacketCost  = 64
 	maxPendingControls = 1024
-	controlTimeout     = 5 * time.Second
+	defaultAckTimeout  = 5 * time.Second
 	readerCloseTimeout = time.Second
 )
 
@@ -50,6 +50,7 @@ type Adapter struct {
 	changed      chan struct{}
 	readErr      error
 
+	ackTimeout    time.Duration
 	inflight      map[controlKey]*controlRequest
 	commands      map[uuid.UUID]struct{}
 	closing       bool
@@ -71,6 +72,7 @@ func NewAdapterWithContext(ctx context.Context, transport *Transport, _ uuid.UUI
 		cancel:       cancel,
 		readLoopDone: make(chan struct{}),
 		changed:      make(chan struct{}),
+		ackTimeout:   defaultAckTimeout,
 		inflight:     make(map[controlKey]*controlRequest),
 		commands:     make(map[uuid.UUID]struct{}),
 	}
@@ -88,6 +90,29 @@ func NewAdapterWithContext(ctx context.Context, transport *Transport, _ uuid.UUI
 // NewAdapter creates a client adapter for a runspace with no parent context.
 func NewAdapter(transport *Transport, runspaceGUID uuid.UUID) *Adapter {
 	return NewAdapterWithContext(context.Background(), transport, runspaceGUID)
+}
+
+// SetAckTimeout sets the deadline for new data and control requests that
+// wait for an acknowledgment. An earlier caller deadline takes precedence.
+// CloseRunspace shares one timeout across all commands and the session.
+// A nonpositive duration restores the five-second default.
+//
+// The timer starts before sending. Interrupting a blocked write requires
+// an underlying writer that supports write deadlines.
+func (a *Adapter) SetAckTimeout(timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = defaultAckTimeout
+	}
+	a.mu.Lock()
+	a.ackTimeout = timeout
+	a.mu.Unlock()
+}
+
+func (a *Adapter) ackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	a.mu.Lock()
+	timeout := a.ackTimeout
+	a.mu.Unlock()
+	return context.WithTimeout(ctx, timeout)
 }
 
 // SetCommandAckHandler sets an observer for CommandAck packets. The observer
@@ -363,7 +388,7 @@ func (a *Adapter) ClosePipelineContext(ctx context.Context, id uuid.UUID) error 
 
 // CloseRunspace closes remaining command transports before closing the session.
 func (a *Adapter) CloseRunspace(ctx context.Context, _ uuid.UUID) error {
-	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	ctx, cancel := a.ackContext(ctx)
 	defer cancel()
 
 	a.mu.Lock()
@@ -405,7 +430,7 @@ func (a *Adapter) request(
 	if err := a.ctx.Err(); err != nil {
 		return fmt.Errorf("%s: %w", key.ack, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	ctx, cancel := a.ackContext(ctx)
 	defer cancel()
 	stop := context.AfterFunc(a.ctx, cancel)
 	defer stop()

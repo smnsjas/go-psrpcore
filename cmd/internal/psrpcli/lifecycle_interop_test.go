@@ -22,6 +22,15 @@ func TestPowerShellMetadataAndStop(t *testing.T) {
 	}
 	defer closeSession(t, session)
 
+	t.Run("availability", func(t *testing.T) {
+		for range 2 {
+			count, err := session.Pool.QueryAvailableRunspaces(ctx)
+			if err != nil || count != 1 {
+				t.Fatalf("idle availability = %d, %v", count, err)
+			}
+		}
+	})
+
 	t.Run("metadata", func(t *testing.T) {
 		const name = "Get-Date"
 		commands, err := session.Pool.GetCommandMetadata(ctx, []string{name})

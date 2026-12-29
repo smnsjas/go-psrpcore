@@ -64,8 +64,8 @@ func TestParseRunspaceAvailability(t *testing.T) {
 				t.Errorf("parseRunspaceAvailability() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			if !tt.wantErr && got != tt.expected {
-				t.Errorf("parseRunspaceAvailability() = %v, want %v", got, tt.expected)
+			if !tt.wantErr && got.count != tt.expected {
+				t.Errorf("parseRunspaceAvailability() = %v, want %v", got.count, tt.expected)
 			}
 		})
 	}

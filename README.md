@@ -134,6 +134,14 @@ default. An earlier context deadline wins. `CloseRunspace` shares one budget
 across all pipeline closes and the session close. To interrupt a blocked
 write, the underlying writer must support write deadlines.
 
+### Availability queries
+
+With the dispatch loop running, use `pool.QueryAvailableRunspaces(ctx)` to
+wait for a fresh reply to a particular request. Set a deadline on `ctx`.
+A successful response of zero means the pool is busy. Use
+`pool.AvailableRunspaces()` for the cached value or
+`pool.WaitForAvailability(ctx, n)` to wait for enough free runspaces.
+
 ### Pipeline buffering
 
 Call `pool.SetPipelineChannelCapacity(n)` before opening a pool to change

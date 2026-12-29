@@ -206,6 +206,8 @@ type Pool struct {
 	availabilityMu          sync.RWMutex
 	availableRunspaces      int
 	availabilityCh          chan struct{}
+	availabilityID          int64
+	availabilityQueries     map[int64]chan int
 	receivedAvailabilityMsg bool // Tracks if server sends RUNSPACE_AVAILABILITY messages
 
 	// Host callback handling
@@ -997,6 +999,12 @@ func (p *Pool) Close(ctx context.Context) error {
 func (p *Pool) setState(newState State) {
 	p.state = newState
 	p.availabilityMu.Lock()
+	if newState != StateOpened {
+		for id, ch := range p.availabilityQueries {
+			delete(p.availabilityQueries, id)
+			close(ch)
+		}
+	}
 	p.notifyAvailabilityLocked()
 	p.availabilityMu.Unlock()
 }
@@ -1109,18 +1117,13 @@ func (p *Pool) createInitRunspacePoolMessage(minRunspaces, maxRunspaces int) (*m
 	return messages.NewInitRunspacePool(p.id, initData), nil
 }
 
-// SendGetAvailableRunspaces sends a GET_AVAILABLE_RUNSPACES query.
+// SendGetAvailableRunspaces sends a query without waiting for its reply.
 func (p *Pool) SendGetAvailableRunspaces(ctx context.Context) error {
-	p.mu.RLock()
-	if p.state != StateOpened {
-		p.mu.RUnlock()
-		return ErrNotOpen
+	id, err := p.beginAvailabilityQuery(nil)
+	if err != nil {
+		return err
 	}
-	p.mu.RUnlock()
-
-	// Use arbitrary CallID 1
-	msg := messages.NewGetAvailableRunspaces(p.id, 1)
-	return p.sendMessage(ctx, msg)
+	return p.sendMessage(ctx, messages.NewGetAvailableRunspaces(p.id, id))
 }
 
 // AvailableRunspaces returns the last known count of available runspaces.
@@ -1396,12 +1399,15 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 		}
 
 	case messages.MessageTypeRunspaceAvailability:
-		count, err := parseRunspaceAvailability(msg.Data)
+		reply, err := parseRunspaceAvailability(msg.Data)
 		if err != nil {
 			p.logWarn("Failed to parse availability (%T)", err)
 			break
 		}
-		p.updateAvailability(count)
+		p.updateAvailability(reply.count)
+		if reply.id != 0 {
+			p.completeAvailabilityQuery(reply)
+		}
 	}
 	return false, nil
 }
@@ -1944,45 +1950,47 @@ func parseRunspacePoolState(data []byte) (*runspacePoolStateInfo, error) {
 	return info, nil
 }
 
-// parseRunspaceAvailability parses RUNSPACE_AVAILABILITY message data.
-func parseRunspaceAvailability(data []byte) (int, error) {
-	// The payload is typically a Long (int64) representing the number of available runspaces.
-	// Example: <Obj RefId="0"><I64>1</I64></Obj>
-	// However, HvSocket may return a PSObject without a base value (Value=nil).
-	// In that case, we treat it as "availability unknown" and return 0.
-
+func parseRunspaceAvailability(data []byte) (availabilityReply, error) {
 	deser := serialization.NewDeserializer()
 	defer deser.Close()
 	objs, err := deser.Deserialize(data)
 	if err != nil {
-		return 0, fmt.Errorf("deserialize availability: %w", err)
+		return availabilityReply{}, fmt.Errorf("deserialize availability: %w", err)
 	}
 
 	if len(objs) == 0 {
-		// Empty response - treat as unknown availability
-		return 0, nil
+		return availabilityReply{}, errors.New("empty availability response")
 	}
 
 	value := objs[0]
 	if obj, ok := value.(*serialization.PSObject); ok {
-		value = obj.Value
-		if count, ok := availabilityCount(value); ok {
-			return count, nil
+		// Only a numeric GET response with an echoed call ID can complete
+		// a query. SET_MIN/MAX_RUNSPACES replies carry a boolean instead.
+		if v, present := obj.Get("SetMinMaxRunspacesResponse"); present {
+			count, valid := availabilityCount(v)
+			if !valid {
+				return availabilityReply{}, fmt.Errorf("invalid availability count of type %T", v)
+			}
+			ci, _ := obj.Get("ci")
+			id, _ := ci.(int64)
+			return availabilityReply{id: id, count: count}, nil
 		}
-		for _, name := range []string{"SetMinMaxRunspacesResponse", "Count", "Availability"} {
+		// Legacy counts can still update the cache without acknowledging a probe.
+		value = obj.Value
+		for _, name := range []string{"Count", "Availability"} {
 			prop, _ := obj.Get(name)
 			if count, ok := availabilityCount(prop); ok {
-				return count, nil
+				return availabilityReply{count: count}, nil
 			}
 		}
 	}
 	if count, ok := availabilityCount(value); ok {
-		return count, nil
+		return availabilityReply{count: count}, nil
 	}
 	if value == nil {
-		return 0, nil
+		return availabilityReply{}, nil
 	}
-	return 0, fmt.Errorf("unexpected type for availability: %T", value)
+	return availabilityReply{}, fmt.Errorf("unexpected type for availability: %T", value)
 }
 
 func availabilityCount(value any) (int, bool) {

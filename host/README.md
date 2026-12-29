@@ -1,352 +1,65 @@
-# Host Callback Handling
+# PowerShell host callbacks
 
-This package implements PowerShell host callback handling for interactive PSRP sessions.
+Install a `host.Host` with `pool.SetHost` before opening the runspace.
+The pool advertises the available host and UI. A pipeline can inherit that
+host. The client runs callbacks in order on a bounded per-pool queue, so
+long-running callbacks should honor cancellation. For noninteractive
+commands, use `host.NewNullHost()` and avoid scripts that prompt.
 
-## Overview
+## Implementing a prompt
 
-PowerShell scripts can interact with the user through the host interface (prompts, credentials, progress reporting, etc.). When PowerShell needs user interaction, it sends host callback messages to the client, which must respond appropriately.
-
-The PSRP protocol defines two types of host callback messages:
-
-- **RUNSPACEPOOL_HOST_CALL / RUNSPACEPOOL_HOST_RESPONSE**: Host callbacks at the runspace pool level
-- **PIPELINE_HOST_CALL / PIPELINE_HOST_RESPONSE**: Host callbacks during pipeline execution
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                  PowerShell Server                      │
-│  ┌────────────────────────────────────────────────┐     │
-│  │  Script needs user input                      │     │
-│  │  (e.g., Read-Host, Get-Credential)            │     │
-│  └───────────────────┬────────────────────────────┘     │
-└────────────────────┼─────────────────────────────────────┘
-                     │
-                     │ RUNSPACEPOOL_HOST_CALL
-                     │ (MethodID, Parameters)
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│                    Go Client                            │
-│  ┌───────────────────────────────────────────────┐      │
-│  │  CallbackHandler.HandleCall()                │      │
-│  │  • Decodes RemoteHostCall                    │      │
-│  │  • Dispatches to Host.UI() method            │      │
-│  │  • Encodes RemoteHostResponse                │      │
-│  └───────────────────┬───────────────────────────┘      │
-└────────────────────┼─────────────────────────────────────┘
-                     │
-                     │ RUNSPACEPOOL_HOST_RESPONSE
-                     │ (CallID, ReturnValue)
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│                  PowerShell Server                      │
-│  Script continues execution with response               │
-└─────────────────────────────────────────────────────────┘
-```
-
-## Host Method IDs
-
-The following method IDs map to `PSHostUserInterface` methods:
-
-| Method ID | Method Name            | Parameters                                                | Return Value          |
-|-----------|------------------------|-----------------------------------------------------------|-----------------------|
-| 1         | Read                   | None                                                      | KeyInfo               |
-| 2         | ReadLine               | None                                                      | String                |
-| 3         | WriteErrorLine         | String (message)                                          | None                  |
-| 4         | Write                  | String (text)                                             | None                  |
-| 5         | WriteDebugLine         | String (message)                                          | None                  |
-| 6         | WriteVerboseLine       | String (message)                                          | None                  |
-| 7         | WriteWarningLine       | String (message)                                          | None                  |
-| 8         | WriteInformation       | String (message)                                          | None                  |
-| 9         | Prompt                 | String (caption), String (message), []FieldDescription    | Map[String]Interface  |
-| 10        | PromptForCredential    | String (caption), String (message), String (user), String (target) | PSCredential |
-| 11        | PromptForChoice        | String (caption), String (message), []ChoiceDescription, Int (default) | Int (selected) |
-| 12        | PromptForPassword      | String (caption), String (message)                        | SecureString          |
-
-## Usage
-
-### Default (Non-Interactive) Host
-
-For non-interactive scenarios, use the `NullHost`:
+Embed the default host and override the UI methods your application supports.
+This example takes a prepared line of input. A real UI should avoid placing
+passwords in ordinary strings or logging prompt data.
 
 ```go
-import (
-    "github.com/smnsjas/go-psrpcore/runspace"
-    "github.com/smnsjas/go-psrpcore/host"
-)
+type localHost struct {
+    *host.NullHost
+    input string
+}
 
-// Create pool with default NullHost
-pool := runspace.New(transport, poolID)
+func (h localHost) UI() host.HostUI {
+    return &lineUI{input: h.input}
+}
 
-// NullHost will respond to all callbacks with safe defaults:
-// - ReadLine returns empty string
-// - Write* methods are no-ops
-// - Prompts return default values
+type lineUI struct {
+    host.NullHostUI
+    input string
+}
+
+func (ui *lineUI) ReadLine() (string, error) { return ui.input, nil }
 ```
 
-### Custom Interactive Host
+For a cancellation-aware host, implement
+`HandleHostCall(context.Context, *host.RemoteHostCall) *host.RemoteHostResponse`.
+The method must return promptly when canceled. The pool supplies the request
+identifiers. Avoid returning raw diagnostic information to the peer.
 
-Implement the `Host` and `HostUI` interfaces for interactive sessions:
+## Wire contract
 
-```go
-package main
+The [method IDs](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/ddd2a4d1-797d-4d73-8372-7a77a62fb204)
+are defined in [callback.go](callback.go). Common UI calls include
 
-import (
-    "bufio"
-    "fmt"
-    "os"
+| ID | Method |
+| --- | --- |
+| 11 | ReadLine |
+| 12 | ReadLineAsSecureString |
+| 13–17 | Write and WriteLine overloads |
+| 18–22 | Error, debug, progress, verbose and warning output |
+| 23 | Prompt |
+| 24–25 | PromptForCredential |
+| 26 | PromptForChoice |
 
-    "github.com/smnsjas/go-psrpcore/host"
-    "github.com/smnsjas/go-psrpcore/objects"
-)
+A call contains `ci` (Int64), `mi` (method enum) and `mp` (list).
+A reply echoes `ci` and `mi` and carries `mr` for the result or `me` for a
+sanitized exception record. A call with ID `-100` needs no reply.
+Each message is one raw CLIXML object.
 
-// InteractiveHost implements host.Host for terminal interaction
-type InteractiveHost struct {
-    scanner *bufio.Scanner
-}
+[Secure prompts](../docs/session-key-implementation-guide.md) require
+a session key. The default handler returns an exception for multiple selection.
+Full raw-console and interactive-session hosting are outside the implemented subset. See [the local peer tests](../cmd/internal/psrpcli/host_interop_test.go)
+for ordinary input, exceptions, credentials and secure values.
 
-func NewInteractiveHost() *InteractiveHost {
-    return &InteractiveHost{
-        scanner: bufio.NewScanner(os.Stdin),
-    }
-}
-
-func (h *InteractiveHost) GetName() string           { return "go-psrp-interactive" }
-func (h *InteractiveHost) GetVersion() host.Version  { return host.Version{Major: 1, Minor: 0} }
-func (h *InteractiveHost) GetInstanceId() string     { return "custom-host-id" }
-func (h *InteractiveHost) GetCurrentCulture() string { return "en-US" }
-func (h *InteractiveHost) GetCurrentUICulture() string { return "en-US" }
-func (h *InteractiveHost) UI() host.HostUI           { return &InteractiveHostUI{scanner: h.scanner} }
-
-// InteractiveHostUI implements host.HostUI for terminal interaction
-type InteractiveHostUI struct {
-    scanner *bufio.Scanner
-}
-
-func (ui *InteractiveHostUI) ReadLine() (string, error) {
-    fmt.Print("PS> ")
-    if ui.scanner.Scan() {
-        return ui.scanner.Text(), nil
-    }
-    return "", ui.scanner.Err()
-}
-
-func (ui *InteractiveHostUI) ReadLineAsSecureString() (*objects.SecureString, error) {
-    // In production, use terminal.ReadPassword for secure input
-    fmt.Print("Password: ")
-    if ui.scanner.Scan() {
-        return objects.NewSecureString(ui.scanner.Text())
-    }
-    return nil, ui.scanner.Err()
-}
-
-func (ui *InteractiveHostUI) Write(text string) {
-    fmt.Print(text)
-}
-
-func (ui *InteractiveHostUI) WriteLine(text string) {
-    fmt.Println(text)
-}
-
-func (ui *InteractiveHostUI) WriteErrorLine(text string) {
-    fmt.Fprintf(os.Stderr, "ERROR: %s\n", text)
-}
-
-func (ui *InteractiveHostUI) WriteDebugLine(text string) {
-    fmt.Printf("DEBUG: %s\n", text)
-}
-
-func (ui *InteractiveHostUI) WriteVerboseLine(text string) {
-    fmt.Printf("VERBOSE: %s\n", text)
-}
-
-func (ui *InteractiveHostUI) WriteWarningLine(text string) {
-    fmt.Printf("WARNING: %s\n", text)
-}
-
-func (ui *InteractiveHostUI) WriteProgress(sourceId int64, record *objects.ProgressRecord) {
-    fmt.Printf("Progress: %d%%\n", record.PercentComplete)
-}
-
-func (ui *InteractiveHostUI) Prompt(caption, message string, descriptions []host.FieldDescription) (map[string]interface{}, error) {
-    fmt.Println(caption)
-    fmt.Println(message)
-
-    results := make(map[string]interface{})
-    for _, desc := range descriptions {
-        fmt.Printf("%s: ", desc.Label)
-        if ui.scanner.Scan() {
-            results[desc.Name] = ui.scanner.Text()
-        }
-    }
-    return results, nil
-}
-
-func (ui *InteractiveHostUI) PromptForCredential(caption, message, userName, targetName string, allowedCredentialTypes host.CredentialTypes, options host.CredentialUIOptions) (*objects.PSCredential, error) {
-    fmt.Println(caption)
-    fmt.Println(message)
-
-    var user string
-    if userName != "" {
-        user = userName
-    } else {
-        fmt.Print("Username: ")
-        if ui.scanner.Scan() {
-            user = ui.scanner.Text()
-        }
-    }
-
-    // In production, use terminal.ReadPassword
-    fmt.Print("Password: ")
-    var password string
-    if ui.scanner.Scan() {
-        password = ui.scanner.Text()
-    }
-
-    securePass, err := objects.NewSecureString(password)
-    if err != nil {
-        return nil, err
-    }
-    return objects.NewPSCredential(user, securePass), nil
-}
-
-func (ui *InteractiveHostUI) PromptForChoice(caption, message string, choices []host.ChoiceDescription, defaultChoice int) (int, error) {
-    fmt.Println(caption)
-    fmt.Println(message)
-
-    for i, choice := range choices {
-        fmt.Printf("[%d] %s\n", i, choice.Label)
-    }
-
-    fmt.Printf("Choice [%d]: ", defaultChoice)
-    if ui.scanner.Scan() {
-        text := ui.scanner.Text()
-        if text == "" {
-            return defaultChoice, nil
-        }
-
-        var choice int
-        if _, err := fmt.Sscanf(text, "%d", &choice); err != nil {
-            return defaultChoice, err
-        }
-        return choice, nil
-    }
-
-    return defaultChoice, ui.scanner.Err()
-}
-
-// Use the interactive host
-func main() {
-    pool := runspace.New(transport, poolID)
-    pool.SetHost(NewInteractiveHost())
-
-    ctx := context.Background()
-    if err := pool.Open(ctx); err != nil {
-        log.Fatal(err)
-    }
-    defer pool.Close(ctx)
-
-    // Now when PowerShell scripts call Read-Host or Get-Credential,
-    // they will interact with the terminal
-}
-```
-
-## Message Flow Example
-
-### PowerShell Script with Read-Host
-
-```powershell
-$name = Read-Host "Enter your name"
-Write-Host "Hello, $name"
-```
-
-### PSRP Message Exchange
-
-```
-Client                                   Server
-  │                                         │
-  ├─── CREATE_PIPELINE ───────────────────>│
-  │    (script: Read-Host "Enter...")      │
-  │                                         │
-  │<─── RUNSPACEPOOL_HOST_CALL ────────────┤
-  │    CallID: 1                            │
-  │    MethodID: 2 (ReadLine)              │
-  │    Parameters: []                       │
-  │                                         │
-  │    [Client calls Host.UI().ReadLine()]  │
-  │    [User types: "Alice"]                │
-  │                                         │
-  ├─── RUNSPACEPOOL_HOST_RESPONSE ───────>│
-  │    CallID: 1                            │
-  │    ExceptionRaised: false               │
-  │    ReturnValue: "Alice"                 │
-  │                                         │
-  │<─── PIPELINE_OUTPUT ────────────────────┤
-  │    Data: "Hello, Alice"                 │
-  │                                         │
-  │<─── PIPELINE_STATE ─────────────────────┤
-  │    State: Completed                     │
-```
-
-## CLIXML Encoding
-
-### RemoteHostCall Structure
-
-```xml
-<Obj RefId="0">
-  <TN RefId="0">
-    <T>Microsoft.PowerShell.Remoting.Internal.RemoteHostCall</T>
-  </TN>
-  <MS>
-    <I64 N="ci">1</I64>              <!-- CallID -->
-    <I32 N="mi">2</I32>              <!-- MethodID (ReadLine) -->
-    <LST N="mp"/>                    <!-- Empty parameters -->
-  </MS>
-</Obj>
-```
-
-### RemoteHostResponse Structure
-
-```xml
-<Obj RefId="0">
-  <TN RefId="0">
-    <T>Microsoft.PowerShell.Remoting.Internal.RemoteHostResponse</T>
-  </TN>
-  <MS>
-    <I64 N="ci">1</I64>              <!-- CallID -->
-    <B N="er">false</B>              <!-- ExceptionRaised -->
-    <S N="rv">Alice</S>              <!-- ReturnValue -->
-  </MS>
-</Obj>
-```
-
-## Testing
-
-Run host callback tests:
-
-```bash
-go test ./host/... -v
-```
-
-Run integration test with runspace pool:
-
-```bash
-go test ./runspace/... -v -run TestHostCallback
-```
-
-## Common PowerShell Commands That Trigger Callbacks
-
-- `Read-Host "prompt"` → ReadLine
-- `Get-Credential` → PromptForCredential
-- `Write-Error "message"` → WriteErrorLine
-- `Write-Verbose "message"` → WriteVerboseLine
-- `Write-Warning "message"` → WriteWarningLine
-- `Write-Debug "message"` → WriteDebugLine
-- `$Host.UI.PromptForChoice(...)` → PromptForChoice
-- `Write-Progress ...` → WriteProgress
-
-## Reference
-
-- **MS-PSRP Section 2.2.3.17**: Host Call Messages
-- **MS-PSRP Section 3.2.2**: RunspacePool State Machine
-- **psrpcore**: [host_method.py](https://github.com/jborean93/psrpcore) (Python reference implementation)
+Run `go test ./host` for the codec and handler tests and
+`go test -count=1 -v ./cmd/internal/psrpcli -run TestPowerShellHostInterop`
+with a local PowerShell 7 executable.

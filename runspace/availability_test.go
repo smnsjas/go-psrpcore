@@ -2,7 +2,9 @@ package runspace
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -91,45 +93,59 @@ func TestWaitForAvailability_FailsWhenNotOpened(t *testing.T) {
 }
 
 func TestWaitForAvailability_ChannelNotification(t *testing.T) {
-	transport := &mockTransport{}
-	pool := New(transport, uuid.New())
+	synctest.Test(t, func(t *testing.T) {
+		pool := New(newMockTransport(), uuid.New())
+		pool.ResumeOpened()
 
-	// Set pool to Opened state
-	pool.mu.Lock()
-	pool.state = StateOpened
-	pool.mu.Unlock()
-
-	// Availability is 0 initially
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	// Start wait in background
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- pool.WaitForAvailability(ctx, 1)
-	}()
-
-	// Give it time to start waiting
-	time.Sleep(50 * time.Millisecond)
-
-	// Simulate receiving RUNSPACE_AVAILABILITY message
-	pool.availabilityMu.Lock()
-	pool.availableRunspaces = 2
-	if pool.availabilityCh == nil {
-		pool.availabilityCh = make(chan int, 1)
-	}
-	pool.availabilityCh <- 2
-	pool.availabilityMu.Unlock()
-
-	// Wait should complete
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Errorf("Expected no error after availability update, got %v", err)
+		const waiters = 4
+		results := make(chan error, waiters)
+		for range waiters {
+			go func() { results <- pool.WaitForAvailability(t.Context(), 2) }()
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Error("WaitForAvailability did not return after channel notification")
-	}
+		synctest.Wait()
+		pool.updateAvailability(1)
+		synctest.Wait()
+		select {
+		case err := <-results:
+			t.Fatalf("a waiter finished below the requested availability: %v", err)
+		default:
+		}
+
+		pool.updateAvailability(2)
+		synctest.Wait()
+		for range waiters {
+			select {
+			case err := <-results:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				t.Fatal("an availability waiter missed the broadcast")
+			}
+		}
+	})
+}
+
+func TestWaitForAvailability_EndsWhenPoolCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := New(newMockTransport(), uuid.New())
+		pool.ResumeOpened()
+		result := make(chan error, 1)
+		go func() { result <- pool.WaitForAvailability(t.Context(), 1) }()
+		synctest.Wait()
+		if err := pool.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, ErrNotOpen) && !errors.Is(err, context.Canceled) {
+				t.Fatalf("wait error after closure = %v", err)
+			}
+		default:
+			t.Fatal("availability waiter remained blocked after closure")
+		}
+	})
 }
 
 func TestRunspaceUtilization(t *testing.T) {

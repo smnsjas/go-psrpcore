@@ -9,6 +9,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const disconnectedStateName = "Disconnected"
+
 func TestMessageEncodeDecodeRoundTrip(t *testing.T) {
 	tests := []struct {
 		name string
@@ -427,7 +429,7 @@ func TestRunspacePoolStates(t *testing.T) {
 		{"Closing", RunspacePoolStateClosing, 3},
 		{"Closed", RunspacePoolStateClosed, 4},
 		{"Broken", RunspacePoolStateBroken, 5},
-		{"Disconnected", RunspacePoolStateDisconnected, 6},
+		{disconnectedStateName, RunspacePoolStateDisconnected, 6},
 		{"Connecting", RunspacePoolStateConnecting, 7},
 	}
 
@@ -452,7 +454,7 @@ func TestPipelineStates(t *testing.T) {
 		{"Stopped", PipelineStateStopped, 3},
 		{"Completed", PipelineStateCompleted, 4},
 		{"Failed", PipelineStateFailed, 5},
-		{"Disconnected", PipelineStateDisconnected, 6},
+		{disconnectedStateName, PipelineStateDisconnected, 6},
 	}
 
 	for _, s := range states {
@@ -652,7 +654,7 @@ func formatHexDump(data []byte) string {
 		}
 		buf.WriteString("  ")
 		for j := i; j < end; j++ {
-			buf.WriteString(fmt.Sprintf("%02x ", data[j]))
+			fmt.Fprintf(&buf, "%02x ", data[j])
 		}
 		buf.WriteString("\n")
 	}

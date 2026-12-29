@@ -1,0 +1,74 @@
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">
+  <Obj RefId="0">
+    <MS>
+      <S N="Cmd">param($a,$b) $b</S>
+      <B N="IsScript">true</B>
+      <B N="UseLocalScope">true</B>
+      <Obj N="MergeMyResult" RefId="1">
+        <TN RefId="0">
+          <T>System.Management.Automation.Runspaces.PipelineResultTypes</T>
+          <T>System.Enum</T>
+          <T>System.ValueType</T>
+          <T>System.Object</T>
+        </TN>
+        <ToString>Error</ToString>
+        <I32>2</I32>
+      </Obj>
+      <Obj N="MergeToResult" RefId="2">
+        <TNRef RefId="0" />
+        <ToString>Output</ToString>
+        <I32>1</I32>
+      </Obj>
+      <Obj N="MergePreviousResults" RefId="3">
+        <TNRef RefId="0" />
+        <ToString>None</ToString>
+        <I32>0</I32>
+      </Obj>
+      <Obj N="MergeError" RefId="4">
+        <TNRef RefId="0" />
+        <ToString>Output</ToString>
+        <I32>1</I32>
+      </Obj>
+      <Obj N="MergeWarning" RefId="5">
+        <TNRef RefId="0" />
+        <ToString>None</ToString>
+        <I32>0</I32>
+      </Obj>
+      <Obj N="MergeVerbose" RefId="6">
+        <TNRef RefId="0" />
+        <ToString>None</ToString>
+        <I32>0</I32>
+      </Obj>
+      <Obj N="MergeDebug" RefId="7">
+        <TNRef RefId="0" />
+        <ToString>None</ToString>
+        <I32>0</I32>
+      </Obj>
+      <Obj N="MergeInformation" RefId="8">
+        <TNRef RefId="0" />
+        <ToString>None</ToString>
+        <I32>0</I32>
+      </Obj>
+      <Obj N="Args" RefId="9">
+        <TN RefId="1">
+          <T>System.Collections.Generic.List`1[[System.Management.Automation.PSObject, System.Management.Automation, Version=7.7.0.500, Culture=neutral, PublicKeyToken=31bf3856ad364e35]]</T>
+          <T>System.Object</T>
+        </TN>
+        <LST>
+          <Obj RefId="10">
+            <MS>
+              <Nil N="N" />
+              <Nil N="V" />
+            </MS>
+          </Obj>
+          <Obj RefId="11">
+            <MS>
+              <Nil N="N" />
+              <S N="V">following</S>
+            </MS>
+          </Obj>
+        </LST>
+      </Obj>
+    </MS>
+  </Obj>
+</Objs>

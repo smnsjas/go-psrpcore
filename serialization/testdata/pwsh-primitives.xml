@@ -1,0 +1,25 @@
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">
+  <Obj RefId="0">
+    <TN RefId="0">
+      <T>System.Object[]</T>
+      <T>System.Array</T>
+      <T>System.Object</T>
+    </TN>
+    <LST>
+      <SB>-8</SB>
+      <By>255</By>
+      <I16>-8</I16>
+      <U16>65535</U16>
+      <U32>42</U32>
+      <U64>18446744073709551615</U64>
+      <Sg>0.5</Sg>
+      <D>1.25</D>
+      <TS>-P10675199DT2H48M5.4775808S</TS>
+      <DT>2026-03-04T00:00:00</DT>
+      <C>65</C>
+      <URI>https://example.com/a</URI>
+      <SBK>1</SBK>
+      <Db>INF</Db>
+    </LST>
+  </Obj>
+</Objs>

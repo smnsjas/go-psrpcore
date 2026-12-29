@@ -11,7 +11,7 @@ func TestFragmentEncodeDecode(t *testing.T) {
 		frag *Fragment
 	}{
 		{
-			name: "single fragment",
+			name: "encode one complete frame",
 			frag: &Fragment{
 				ObjectID:   1,
 				FragmentID: 0,
@@ -41,7 +41,7 @@ func TestFragmentEncodeDecode(t *testing.T) {
 			},
 		},
 		{
-			name: "empty data",
+			name: "encode a header without payload",
 			frag: &Fragment{
 				ObjectID:   1,
 				FragmentID: 0,
@@ -367,4 +367,57 @@ func TestAssemblerDoSProtection(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	})
+}
+
+func TestOrderedAssemblerEnforcesSequenceAndByteLimit(t *testing.T) {
+	a := NewOrderedAssembler(6)
+	add := func(id, seq uint64, start, end bool, data string) (bool, []byte, error) {
+		return a.Add(&Fragment{ObjectID: id, FragmentID: seq, Start: start, End: end, Data: []byte(data)})
+	}
+	if _, _, err := add(1, 2, false, true, "later"); err == nil {
+		t.Fatal("accepted an end fragment without a start")
+	}
+	if complete, _, err := add(1, 0, true, false, "abc"); complete || err != nil {
+		t.Fatalf("first fragment: complete=%v, error=%v", complete, err)
+	}
+	if _, _, err := add(1, 2, false, true, "de"); err == nil {
+		t.Fatal("accepted a gap in the fragment sequence")
+	}
+	if _, _, err := add(2, 0, true, true, "defg"); err == nil {
+		t.Fatal("accepted payload over the aggregate byte limit")
+	}
+	if complete, data, err := add(2, 0, true, true, "def"); !complete || string(data) != "def" || err != nil {
+		t.Fatalf("interleaved object: complete=%v, data=%q, error=%v", complete, data, err)
+	}
+	if complete, data, err := add(1, 1, false, true, "123"); !complete || string(data) != "abc123" || err != nil {
+		t.Fatalf("final fragment: complete=%v, data=%q, error=%v", complete, data, err)
+	}
+	if a.Pending() != 0 {
+		t.Fatal("completed objects still count against the limit")
+	}
+}
+
+func TestFragmentSizeBoundary(t *testing.T) {
+	for _, limit := range []int{-1, HeaderSize - 1, HeaderSize} {
+		f := NewFragmenterWithID(limit, 17)
+		if _, err := f.Fragment([]byte{1}); err == nil || f.objectID != 17 {
+			t.Errorf("limit %d: invalid payload accepted or ID consumed", limit)
+		}
+		_, err := f.Fragment(nil)
+		if (err == nil) != (limit == HeaderSize) {
+			t.Errorf("limit %d: empty payload: %v", limit, err)
+		}
+	}
+	for _, limit := range []int{0, HeaderSize + 1} {
+		frames, err := NewFragmenter(limit).Fragment([]byte{1, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range frames {
+			wire, encodeErr := frame.Encode()
+			if encodeErr != nil || limit != 0 && len(wire) > limit {
+				t.Fatalf("limit %d: %d bytes: %v", limit, len(wire), encodeErr)
+			}
+		}
+	}
 }

@@ -9,11 +9,14 @@ func (p *Pool) SetSecurityEventCallback(callback SecurityEventCallback) {
 	p.securityCallback = callback
 }
 
-// emitSecurityEventLocked invokes the security callback if set.
-// Caller MUST hold p.mu.
-func (p *Pool) emitSecurityEventLocked(event string, details map[string]any) {
-	cb := p.securityCallback
-	if cb != nil {
-		cb(event, details)
+func notifySessionLifecycle(cb SecurityEventCallback, subtype, outcome string, details map[string]any) {
+	if cb == nil {
+		return
 	}
+	if details == nil {
+		details = make(map[string]any, 2)
+	}
+	details["subtype"] = subtype
+	details["outcome"] = outcome
+	cb("session_lifecycle", details)
 }

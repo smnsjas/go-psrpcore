@@ -1,0 +1,450 @@
+package serialization
+
+import (
+	"bytes"
+	"embed"
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/smnsjas/go-psrpcore/objects"
+)
+
+//go:embed testdata/pwsh-*.xml
+var powerShellFixtures embed.FS
+
+func readPowerShellFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := powerShellFixtures.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func decodeFixture(t *testing.T, d *Deserializer, payload []byte) []any {
+	t.Helper()
+	values, err := d.Deserialize(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return values
+}
+
+func TestPowerShellPrimitiveFixture(t *testing.T) {
+	t.Parallel()
+
+	d := NewDeserializer()
+	defer d.Close()
+	s := NewSerializer()
+	defer s.Close()
+	// Serialize from PowerShell with [Management.Automation.PSSerializer]::Serialize.
+	values := decodeFixture(t, d, readPowerShellFixture(t, "pwsh-primitives.xml"))[0].([]any)
+	want := []any{
+		int8(-8), uint8(255), int16(-8), uint16(math.MaxUint16), uint32(42), uint64(math.MaxUint64),
+		float32(0.5), Decimal("1.25"), TimeSpan(math.MinInt64),
+		UnspecifiedDateTime{time.Date(2026, time.March, 4, 0, 0, 0, 0, time.UTC)},
+		Char(65), URI("https://example.com/a"), &objects.ScriptBlock{Text: "1"}, math.Inf(1),
+	}
+	if !reflect.DeepEqual(values, want) {
+		t.Fatalf("decoded primitives = %#v, want %#v", values, want)
+	}
+	data, err := s.Serialize(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// These tags distinguish types or carry extra lexical information.
+	for _, fragment := range []string{
+		"<SB>-8</SB>", "<SBK>1</SBK>", "<Db>INF</Db>", "<DT>2026-03-04T00:00:00</DT>",
+		"<TS>-P10675199DT2H48M5.4775808S</TS>",
+	} {
+		if !bytes.Contains(data, []byte(fragment)) {
+			t.Errorf("payload missing %s: %s", fragment, data)
+		}
+	}
+	got := decodeFixture(t, d, data)
+	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+		t.Fatalf("primitive round trip = %#v", got)
+	}
+}
+
+func TestPrimitiveLimits(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+
+	for _, input := range []any{
+		Decimal("79228162514264337593543950336"),
+		Decimal("0.00000000000000000000000000001"),
+		time.Nanosecond,
+		time.Date(2026, 1, 1, 0, 0, 0, 1, time.UTC),
+	} {
+		if data, err := s.SerializeRaw(input); err == nil || data != nil {
+			t.Errorf("SerializeRaw(%v) = %q, %v", input, data, err)
+		}
+	}
+	for _, input := range []string{
+		"<By>256</By>",
+		"<SB>-129</SB>",
+		"<I16>32768</I16>",
+		"<U64>18446744073709551616</U64>",
+		"<B>maybe</B>",
+		"<TS>P10675199DT2H48M5.4775808S</TS>",
+		"<TS>PT0.00000001S</TS>",
+		"<DT>2026-01-01T00:00:00.00000001Z</DT>",
+		"<Unknown/>",
+	} {
+		if got, err := d.Deserialize([]byte(input)); err == nil || got != nil {
+			t.Errorf("Deserialize(%q) = %v, %v", input, got, err)
+		}
+	}
+	wide := int64(1) << 40
+	if int64(int(wide)) == wide {
+		data, err := s.SerializeRaw(int(wide))
+		if err != nil || string(data) != "<I64>1099511627776</I64>" {
+			t.Errorf("wide int serialized to %s, %v", data, err)
+		}
+	}
+}
+
+func TestDistinctPropertySetsAndEscapedNames(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	s := NewSerializer()
+	defer s.Close()
+
+	const key = "A & B \"_x0041_\"\n"
+	obj := &PSObject{
+		Value: int32(3),
+		Properties: map[string]any{
+			key: "adapted",
+			"":  uint8(8),
+		},
+		Members: map[string]any{
+			key:     nil,
+			"group": MemberSet{"child": "grouped"},
+			"other": "preserved",
+		},
+		OrderedMemberKeys: []string{key, key},
+	}
+	data, err := s.SerializeRaw(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeFixture(t, d, data)[0].(*PSObject)
+	if got.Value != obj.Value || !reflect.DeepEqual(got.Properties, obj.Properties) || !reflect.DeepEqual(got.Members, obj.Members) {
+		t.Errorf("stored %#v and got %#v; payload %s", obj, got, data)
+	}
+	if v, ok := got.Get(key); !ok || v != nil {
+		t.Errorf("member did not shadow adapted property: %v, %t", v, ok)
+	}
+	if v, ok := got.Get(""); !ok || v != uint8(8) {
+		t.Errorf("adapted property fallback = %v, %t", v, ok)
+	}
+}
+
+func TestPowerShellCollectionFixture(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	s := NewSerializer()
+	defer s.Close()
+
+	data := readPowerShellFixture(t, "pwsh-collections.xml")
+	values := decodeFixture(t, d, data)[0].([]any)
+	withLabel := values[0].(*PSObject)
+	if label, _ := withLabel.Get("Label"); label != "example" || !reflect.DeepEqual(withLabel.Value, []any{int32(1), int32(2)}) {
+		t.Fatalf("extended ArrayList = %#v", withLabel)
+	}
+	for i, tag := range []string{elemQueue, elemStack} {
+		obj := values[i+1].(*PSObject)
+		if obj.collectionTag != tag || !reflect.DeepEqual(obj.Value, []any{int32(i + 1)}) {
+			t.Errorf("%s (%d) = %#v", tag, i, obj)
+		}
+	}
+	typed := values[3].(Dictionary)
+	if len(typed) != 2 {
+		t.Fatalf("typed hashtable = %#v", typed)
+	}
+	got := make(map[any]any, len(typed))
+	for _, entry := range typed {
+		got[entry.Key] = entry.Value
+	}
+	if got["One"] != int32(1) || got[int32(42)] != "forty" {
+		t.Fatalf("typed keys = %#v", got)
+	}
+	ordered := values[4].(*PSObject).Value
+	if !reflect.DeepEqual(ordered, Dictionary{{"Z", int32(1)}, {"A", int32(2)}}) {
+		t.Errorf("ordered dictionary = %#v", ordered)
+	}
+	encoded, err := s.SerializeRaw(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := decodeFixture(t, d, encoded); len(out) != 1 || !reflect.DeepEqual(out[0], values) {
+		t.Fatalf("collection round trip = %#v", out)
+	}
+}
+
+func TestStringKeyFidelityAndDictionaryCollisions(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+
+	value := map[string]any{"": nil, "_x0041_": int32(1), "A": int32(2), "A & B": "xml literal"}
+	data, err := s.SerializeRaw(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeFixture(t, d, data)
+	if len(got) != 1 || !reflect.DeepEqual(got[0], value) {
+		t.Fatalf("map payload %s decoded as %#v", data, got)
+	}
+	// A Version and a string with identical text remain distinct keys.
+	const versionText = "1.2"
+	versions := Dictionary{{VersionString(versionText), true}, {versionText, false}}
+	versionData, err := s.SerializeRaw(versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = decodeFixture(t, d, versionData)
+	if len(got) != 1 || !reflect.DeepEqual(got[0], versions) {
+		t.Fatalf("version-key payload decoded as %#v", got)
+	}
+
+	duplicate := []byte(`<DCT><En><S N="Key">A</S><Nil N="Value"/></En><En><S N="Key">_x0041_</S><Nil N="Value"/></En></DCT>`)
+	if _, err := d.Deserialize(duplicate); !errors.Is(err, ErrInvalidCLIXML) {
+		t.Errorf("decoded duplicate keys: %v", err)
+	}
+	if _, err := s.SerializeRaw(map[any]any{int(1): "native", int32(1): "fixed"}); !errors.Is(err, ErrInvalidCLIXML) {
+		t.Errorf("encoded colliding key types: %v", err)
+	}
+}
+
+func TestDocumentReferencesAndRawSequence(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializerWithMaxDepth(4)
+	defer d.Close()
+
+	node := &PSObject{Members: make(map[string]any)}
+	node.Members["Self"] = node
+	for range 2 {
+		data, err := s.SerializeMultipleRaw(node, node, "last")
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := decodeFixture(t, d, data)
+		if len(results) != 3 || results[2] != "last" {
+			t.Fatalf("decoded %d roots", len(results))
+		}
+		first, ok := results[0].(*PSObject)
+		if !ok || first != results[1] || first.Members["Self"] != first {
+			t.Fatal("references did not preserve object identity")
+		}
+	}
+	for _, input := range []string{
+		`<Ref RefId="0"/>`,
+		`<Obj><TNRef RefId="0"/></Obj>`,
+		`<Objs><S>first</S></Objs><S>trailing</S>`,
+		`<S>first</S>trailing`,
+	} {
+		if _, err := d.Deserialize([]byte(input)); !errors.Is(err, ErrInvalidCLIXML) {
+			t.Errorf("Deserialize(%q) = %v", input, err)
+		}
+	}
+	d.Reset()
+	if result := decodeFixture(t, d, []byte("<S>ready</S>")); len(result) != 1 || result[0] != "ready" {
+		t.Errorf("result after reset = %#v", result)
+	}
+	if _, err := d.Deserialize([]byte("<Obj><Obj><Obj><Obj><Obj/></Obj></Obj></Obj></Obj>")); !errors.Is(err, ErrMaxRecursionDepth) {
+		t.Errorf("custom depth limit did not survive reset: %v", err)
+	}
+
+	cyclicList := `<Obj RefId="list"><LST><Ref RefId="list"/></LST></Obj><Ref RefId="list"/>`
+	results := decodeFixture(t, d, []byte(cyclicList))
+	list := results[0].(*PSObject)
+	if list.Value.([]any)[0] != list || list != results[1] {
+		t.Fatal("collection references did not retain the initial object")
+	}
+}
+
+func TestPowerShellCommandFixture(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+
+	p := objects.NewPowerShell()
+	p.ApartmentState = 0
+	p.RemoteStreamOptions = 0
+	p.AddToHistory = true
+	p.History = new("original invocation")
+	p.RedirectShellErrorOutputToOutput = true
+	p.HostInfo.IsHostNull = false
+	p.AddCommand("param($a,$b) $b", true)
+	p.Commands[0].UseLocalScope = true
+	p.Commands[0].MergeMyResult = "Error"
+	p.AddParameter("", nil)
+	p.AddParameter("", "following")
+
+	data, err := s.SerializeRaw(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := decodeFixture(t, d, data)[0].(*PSObject).Members
+	apartment := root["ApartmentState"].(*PSObject)
+	streamOptions := root["RemoteStreamOptions"].(*PSObject)
+	if apartment.Value != int32(0) || apartment.TypeNames[0] != "System.Threading.ApartmentState" ||
+		streamOptions.Value != int32(0) || streamOptions.TypeNames[0] != "System.Management.Automation.RemoteStreamOptions" ||
+		root["AddToHistory"] != true || root["HostInfo"].(*PSObject).Members["_isHostNull"] != false {
+		t.Errorf("pipeline options = %#v", root)
+	}
+	inner := root["PowerShell"].(*PSObject).Members
+	if inner["History"] != *p.History || inner["RedirectShellErrorOutputPipe"] != true {
+		t.Errorf("inner pipeline options = %#v", inner)
+	}
+
+	// Generated via Command.ToPSObjectForRemoting(2.3) and PSSerializer.
+	want := decodeFixture(t, d, readPowerShellFixture(t, "pwsh-command.xml"))[0]
+	command := inner["Cmds"].([]any)[0]
+	if !reflect.DeepEqual(command, want) {
+		t.Errorf("encoded command = %#v, PowerShell command = %#v", command, want)
+	}
+
+	p.Commands[0].UseLocalScope = false
+	p.Commands[0].UseLocalScopeSet = true
+	if scope := CommandToPSObject(&p.Commands[0]).Members["UseLocalScope"]; scope != false {
+		t.Errorf("explicit scope false = %v", scope)
+	}
+	p.Commands[0].MergeMyResult = "All"
+	if merge := CommandToPSObject(&p.Commands[0]).Members["MergeInformation"].(*PSRPEnum).Value; merge != 1 {
+		t.Errorf("merging all streams did not include information: %d", merge)
+	}
+	p.Commands[0].MergeMyResult = "invalid"
+	if _, err := s.Serialize(p); err == nil {
+		t.Error("invalid command merge did not fail serialization")
+	}
+	p.ApartmentState = -1
+	if _, err := s.Serialize(p); err == nil {
+		t.Error("invalid apartment state did not fail serialization")
+	}
+}
+
+func TestDecodeUnpairedSurrogate(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	tests := []struct {
+		name string
+		xml  string
+	}{
+		{"high surrogate", `<S>_xD800_</S>`},
+		{"another high surrogate", `<S>_xD801_</S>`},
+		{"low surrogate", `<S>_xDC00_</S>`},
+		{"nonadjacent pair", `<S>_xD800_ _xDC00_</S>`},
+		{"adapted property", `<Obj><Props><S N="_xD800_">value</S></Props></Obj>`},
+		{"extended property", `<Obj><MS><S N="_xD800_">value</S></MS></Obj>`},
+		{"direct property", `<Obj><S N="_xD800_">value</S></Obj>`},
+		{"type name", `<Obj><TN><T>Example_xD800_</T></TN></Obj>`},
+		{"display text", `<Obj><ToString>example_xD800_</ToString></Obj>`},
+		{"dictionary key", `<DCT><En><S N="Key">_xD801_</S><Nil N="Value"/></En></DCT>`},
+		{"script block", `<SBK>_xD801_</SBK>`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := d.Deserialize([]byte(tt.xml))
+			if !errors.Is(err, ErrInvalidCLIXML) || result != nil {
+				t.Errorf("Deserialize returned %v, %v; want a decoding error", result, err)
+			}
+		})
+	}
+}
+
+func TestDecodeSurrogatePairAndLiteral(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	values := decodeFixture(t, d, []byte(`<S>_xD834__xDD1E_</S><S>_x005F_xD800_</S><S>�</S><C>55296</C>`))
+	want := []any{"𝄞", "_xD800_", "�", Char(0xD800)}
+	if !reflect.DeepEqual(values, want) {
+		t.Errorf("decoded %v, want %v", values, want)
+	}
+}
+
+func TestDateTimeUTCAndExplicitOffset(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	s := NewSerializer()
+	defer s.Close()
+
+	// PowerShell serializes UTC with Z and a local date with a numeric offset.
+	for _, suffix := range []string{"Z", "+00:00", "-04:00"} {
+		input := "<DT>2026-03-04T00:00:00" + suffix + "</DT>"
+		values := decodeFixture(t, d, []byte(input))
+		got := values[0].(time.Time)
+		if (got.Location() == time.UTC) != (suffix == "Z") {
+			t.Errorf("%s decoded with zone %v", input, got.Location())
+		}
+		wire, err := s.SerializeRaw(got)
+		if err != nil || string(wire) != input {
+			t.Errorf("round trip %q produced %q, %v", input, wire, err)
+		}
+	}
+}
+
+func TestPreserveCollectionTypesAndReferences(t *testing.T) {
+	t.Parallel()
+	const listType = "System.Collections.ArrayList"
+	const xml = `<Objs><Obj RefId="0"><TN><T>` + listType + `</T></TN><LST><I32>7</I32></LST></Obj>` +
+		`<Ref RefId="0"/><Version>2.3</Version></Objs>`
+	d := NewDeserializer()
+	defer d.Close()
+	defaultValues := decodeFixture(t, d, []byte(xml))
+	if got, ok := defaultValues[0].([]any); !ok || !reflect.DeepEqual(got, []any{int32(7)}) {
+		t.Fatalf("default collection = %#v", defaultValues[0])
+	}
+	if _, ok := defaultValues[2].(string); !ok {
+		t.Errorf("default version type = %T", defaultValues[2])
+	}
+
+	d.SetPreserveTypes(true)
+	d.Reset()
+	typed := decodeFixture(t, d, []byte(xml))
+	verifyPreservedValues := func(got []any) {
+		t.Helper()
+		if len(got) != 3 {
+			t.Fatalf("decoded %d values, want 3", len(got))
+		}
+		list, ok := got[0].(*PSObject)
+		if !ok || got[1] != list || !reflect.DeepEqual(list.TypeNames, []string{listType}) ||
+			!reflect.DeepEqual(list.Value, []any{int32(7)}) {
+			t.Fatalf("type names, list contents, or reference did not survive: %#v", got)
+		}
+		if got[2] != VersionString("2.3") {
+			t.Errorf("preserved version = %#v", got[2])
+		}
+	}
+	verifyPreservedValues(typed)
+
+	s := NewSerializer()
+	defer s.Close()
+	reencoded, err := s.SerializeMultipleRaw(typed...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(reencoded, []byte(`<Ref RefId="0"/>`)) || !bytes.Contains(reencoded, []byte(`<Version>2.3</Version>`)) {
+		t.Errorf("reencoded document lost wire type or reference: %s", reencoded)
+	}
+	verifyPreservedValues(decodeFixture(t, d, reencoded))
+}

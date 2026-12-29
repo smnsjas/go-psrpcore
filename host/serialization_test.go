@@ -24,7 +24,7 @@ func TestEncodeDecodeRemoteHostCall(t *testing.T) {
 			call: &RemoteHostCall{
 				CallID:           2,
 				MethodID:         MethodIDWriteErrorLine,
-				MethodParameters: []interface{}{"error message"},
+				MethodParameters: []interface{}{mockErrorLine},
 			},
 		},
 		{
@@ -35,7 +35,7 @@ func TestEncodeDecodeRemoteHostCall(t *testing.T) {
 				MethodParameters: []interface{}{
 					"Choose an option",
 					"Please select",
-					[]interface{}{"Yes", "No"},
+					[]interface{}{choiceYes, choiceNo},
 					int32(0),
 				},
 			},
@@ -50,14 +50,9 @@ func TestEncodeDecodeRemoteHostCall(t *testing.T) {
 				t.Fatalf("EncodeRemoteHostCall failed: %v", err)
 			}
 
-			// Verify it's valid CLIXML
-			if !strings.Contains(string(encoded), "<Objs") {
-				t.Error("encoded data should contain <Objs> root element")
+			if !strings.HasPrefix(string(encoded), "<Obj ") || !strings.Contains(string(encoded), `N="mi"`) {
+				t.Error("expected a raw host object with a method ID")
 			}
-			if !strings.Contains(string(encoded), "Microsoft.PowerShell.Remoting.Internal.RemoteHostCall") {
-				t.Error("encoded data should contain RemoteHostCall type name")
-			}
-
 			// Decode
 			decoded, err := DecodeRemoteHostCall(encoded)
 			if err != nil {
@@ -90,6 +85,7 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 		{
 			name: "Success response with string return value",
 			response: &RemoteHostResponse{
+				MethodID:        MethodIDReadLine,
 				CallID:          1,
 				ExceptionRaised: false,
 				ReturnValue:     "user input",
@@ -98,6 +94,7 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 		{
 			name: "Success response with int return value",
 			response: &RemoteHostResponse{
+				MethodID:        MethodIDReadLine,
 				CallID:          2,
 				ExceptionRaised: false,
 				ReturnValue:     int32(42),
@@ -106,6 +103,7 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 		{
 			name: "Exception response",
 			response: &RemoteHostResponse{
+				MethodID:        MethodIDReadLine,
 				CallID:          3,
 				ExceptionRaised: true,
 				ReturnValue:     "Operation failed",
@@ -114,6 +112,7 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 		{
 			name: "Response with nil return value",
 			response: &RemoteHostResponse{
+				MethodID:        MethodIDReadLine,
 				CallID:          4,
 				ExceptionRaised: false,
 				ReturnValue:     nil,
@@ -129,14 +128,9 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 				t.Fatalf("EncodeRemoteHostResponse failed: %v", err)
 			}
 
-			// Verify it's valid CLIXML
-			if !strings.Contains(string(encoded), "<Objs") {
-				t.Error("encoded data should contain <Objs> root element")
+			if !strings.HasPrefix(string(encoded), "<Obj ") || !strings.Contains(string(encoded), `N="mi"`) {
+				t.Error("expected a raw host object with a method ID")
 			}
-			if !strings.Contains(string(encoded), "Microsoft.PowerShell.Remoting.Internal.RemoteHostResponse") {
-				t.Error("encoded data should contain RemoteHostResponse type name")
-			}
-
 			// Decode
 			decoded, err := DecodeRemoteHostResponse(encoded)
 			if err != nil {
@@ -167,59 +161,19 @@ func TestEncodeDecodeRemoteHostResponse(t *testing.T) {
 	}
 }
 
-func TestDecodeRemoteHostCall_InvalidData(t *testing.T) {
-	tests := []struct {
-		name string
-		data []byte
-	}{
-		{
-			name: "Empty data",
-			data: []byte{},
-		},
-		{
-			name: "Invalid XML",
-			data: []byte("not xml"),
-		},
-		{
-			name: "Valid XML but missing CallID",
-			data: []byte(`<?xml version="1.0"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS><I32 N="mi">2</I32></MS></Obj></Objs>`),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := DecodeRemoteHostCall(tt.data)
-			if err == nil {
-				t.Error("expected error decoding invalid data")
+func TestInvalidHostMessages(t *testing.T) {
+	for name, data := range map[string]string{
+		"empty":           "",
+		"invalid XML":     "not xml",
+		"missing call ID": `<Obj RefId="0"><MS><I32 N="mi">11</I32><Obj N="mp" RefId="1"><LST /></Obj></MS></Obj>`,
+		"invalid call ID": `<Obj RefId="0"><MS><S N="ci">invalid</S><I32 N="mi">11</I32></MS></Obj>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeRemoteHostCall([]byte(data)); err == nil {
+				t.Error("accepted invalid call")
 			}
-		})
-	}
-}
-
-func TestDecodeRemoteHostResponse_InvalidData(t *testing.T) {
-	tests := []struct {
-		name string
-		data []byte
-	}{
-		{
-			name: "Empty data",
-			data: []byte{},
-		},
-		{
-			name: "Invalid XML",
-			data: []byte("not xml"),
-		},
-		{
-			name: "Valid XML but missing CallID",
-			data: []byte(`<?xml version="1.0"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS><B N="er">false</B></MS></Obj></Objs>`),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := DecodeRemoteHostResponse(tt.data)
-			if err == nil {
-				t.Error("expected error decoding invalid data")
+			if _, err := DecodeRemoteHostResponse([]byte(data)); err == nil {
+				t.Error("accepted invalid response")
 			}
 		})
 	}
@@ -233,7 +187,7 @@ func TestRoundTripComplexCall(t *testing.T) {
 		MethodParameters: []interface{}{
 			"Enter Credentials",
 			"Please provide your credentials",
-			"username",
+			promptUser,
 			"target.example.com",
 		},
 	}
@@ -303,32 +257,50 @@ func TestDecodeRemoteHostCall_InvalidMethodParametersType(t *testing.T) {
 	}
 }
 
-func TestDecodeRemoteHostResponse_InvalidExceptionRaisedType(t *testing.T) {
-	// ExceptionRaised as string instead of bool
-	data := []byte(`<?xml version="1.0"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS><I64 N="ci">1</I64><S N="er">not_bool</S></MS></Obj></Objs>`)
-	_, err := DecodeRemoteHostResponse(data)
-	if err == nil {
-		t.Error("expected error for invalid ExceptionRaised type")
+func TestDecodeRemoteHostResponse_InvalidException(t *testing.T) {
+	data := []byte(`<Obj RefId="0"><MS><I64 N="ci">1</I64><I32 N="mi">11</I32><S N="me">invalid</S></MS></Obj>`)
+	if _, err := DecodeRemoteHostResponse(data); err == nil {
+		t.Error("accepted a string in place of an exception record")
 	}
 }
 
-func TestDecodeRemoteHostResponse_InvalidCallIDType(t *testing.T) {
-	// CallID as string instead of integer
-	data := []byte(`<?xml version="1.0"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS><S N="ci">invalid</S><B N="er">false</B></MS></Obj></Objs>`)
-	_, err := DecodeRemoteHostResponse(data)
-	if err == nil {
-		t.Error("expected error for invalid CallID type")
+func TestHostResponseWireContract(t *testing.T) {
+	raw := []byte(`<Obj RefId="0"><MS><I64 N="ci">9</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><LST /></Obj></MS></Obj>`)
+	call, err := DecodeRemoteHostCall(raw)
+	if err != nil || call.MethodID != MethodIDReadLine || call.CallID != 9 {
+		t.Fatalf("enum decode: %v", err)
 	}
-}
-
-func TestDecodeRemoteHostResponse_MissingExceptionRaised(t *testing.T) {
-	// Missing ExceptionRaised (er) should default to false without error
-	data := []byte(`<?xml version="1.0"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS><I64 N="ci">1</I64></MS></Obj></Objs>`)
-	resp, err := DecodeRemoteHostResponse(data)
+	response := NewCallbackHandler(NewNullHost()).HandleCall(call)
+	response.ExceptionRaised = true
+	const localOnly = "local dialog contents"
+	response.ReturnValue = localOnly
+	wire, err := EncodeRemoteHostResponse(response)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if resp.ExceptionRaised {
-		t.Error("ExceptionRaised should default to false")
+	encoded := string(wire)
+	if !strings.Contains(encoded, `N="me"`) || strings.Contains(encoded, localOnly) || strings.Contains(encoded, `N="mr"`) {
+		t.Error("invalid exception response or local detail leaked")
+	}
+	response.CallID = -100
+	if _, encodeErr := EncodeRemoteHostResponse(response); encodeErr == nil {
+		t.Error("accepted a void response")
+	}
+}
+
+func TestDecodeRemoteHostResponse_MissingMethod(t *testing.T) {
+	if _, err := DecodeRemoteHostResponse([]byte(`<Obj RefId="0"><MS><I64 N="ci">1</I64></MS></Obj>`)); err == nil {
+		t.Error("accepted response without method ID")
+	}
+}
+
+func TestHostIdentityResultsUseWireTypes(t *testing.T) {
+	h := NewCallbackHandler(NewNullHost())
+	for method, tag := range map[MethodID]string{MethodIDGetVersion: "<Version ", MethodIDGetInstanceID: "<G "} {
+		response := h.HandleCall(&RemoteHostCall{MethodID: method, CallID: 1})
+		data, err := EncodeRemoteHostResponse(response)
+		if err != nil || !strings.Contains(string(data), tag) {
+			t.Fatalf("%s has wrong wire type: %s, %v", method, data, err)
+		}
 	}
 }

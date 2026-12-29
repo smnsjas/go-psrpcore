@@ -1,50 +1,17 @@
-// Package psrp provides a pure Go implementation of the PowerShell Remoting Protocol.
+// Package psrp identifies the go-psrpcore module.
 //
-// This library implements MS-PSRP following the sans-IO pattern - it handles protocol
-// logic only, with no transport or I/O code. Consumers provide their own io.ReadWriter
-// for the underlying transport (WSMan, SSH, VMBus, etc.).
+// Use runspace.New with a transport that carries PSRP fragments. The outofproc
+// package adapts a PowerShell process's packet streams to that interface.
+// The caller owns the process or remote connection. Open the pool with a
+// bounded context, then use Pool.CreatePipelineBuilder, AddCommand and Invoke.
+// Consume streams while the pipeline runs, check Wait and close the pool
+// before closing the transport. See cmd/psrp-client for a complete example.
 //
-// # Architecture
+// The messages and fragments packages implement wire framing. The serialization
+// package reads and writes CLIXML. The objects and host packages model typed
+// values and interactive callbacks.
 //
-// The library is organized into layers:
-//
-//   - Client/RunspacePool/PowerShell: High-level API for executing commands
-//   - messages: PSRP message type definitions and encoding
-//   - fragments: Message fragmentation and reassembly
-//   - serialization: CLIXML serialization/deserialization
-//   - objects: PowerShell complex objects (PSCredential, SecureString, etc.)
-//   - host: Host callback interface for interactive sessions
-//
-// # Basic Usage
-//
-//	// Create a client with your transport
-//	client := psrp.NewClient(transport)
-//
-//	// Open a runspace pool
-//	pool, err := client.CreateRunspacePool(ctx)
-//	if err != nil {
-//	    return err
-//	}
-//	defer pool.Close(ctx)
-//
-//	// Execute PowerShell
-//	ps := pool.CreatePowerShell()
-//	ps.AddScript("Get-Process")
-//	output, err := ps.Invoke(ctx)
-//
-// # Transport Agnostic
-//
-// This library does not include any transport code. You must provide an io.ReadWriter
-// that handles the underlying communication. Common transports include:
-//
-//   - WSMan/HTTP(S): Traditional WinRM remoting
-//   - SSH: PowerShell Core cross-platform remoting
-//   - AF_HYPERV/VMBus: PowerShell Direct for Hyper-V VMs
-//   - Named Pipes: Local PowerShell remoting
-//
-// # Reference
-//
-// Protocol specification: https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
+// Protocol specification: https://learn.microsoft.com/openspecs/windows_protocols/ms-psrp/
 package psrp
 
 // Version is the library version.

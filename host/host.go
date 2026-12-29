@@ -96,12 +96,7 @@ type HostUI interface {
 }
 
 // Version represents a host version.
-type Version struct {
-	Major    int
-	Minor    int
-	Build    int
-	Revision int
-}
+type Version = objects.Version
 
 // FieldDescription describes a prompt field.
 type FieldDescription struct {
@@ -169,13 +164,13 @@ func (h *NullHost) GetName() string { return h.name }
 func (h *NullHost) GetVersion() Version { return h.version }
 
 // GetInstanceID returns the host instance ID.
-func (h *NullHost) GetInstanceID() string { return "00000000-0000-0000-0000-000000000000" }
+func (h *NullHost) GetInstanceID() string { return nullInstanceID }
 
 // GetCurrentCulture returns the current culture.
-func (h *NullHost) GetCurrentCulture() string { return "en-US" }
+func (h *NullHost) GetCurrentCulture() string { return DefaultCulture }
 
 // GetCurrentUICulture returns the current UI culture.
-func (h *NullHost) GetCurrentUICulture() string { return "en-US" }
+func (h *NullHost) GetCurrentUICulture() string { return DefaultCulture }
 
 // UI returns the host UI implementation.
 func (h *NullHost) UI() HostUI { return &NullHostUI{} }

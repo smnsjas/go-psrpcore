@@ -45,13 +45,14 @@
 package runspace
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -92,7 +93,8 @@ type Logger interface {
 // NoOpLogger is a logger that does nothing.
 type NoOpLogger struct{}
 
-func (l NoOpLogger) Printf(format string, v ...interface{}) {}
+// Printf discards the supplied message.
+func (NoOpLogger) Printf(_ string, _ ...interface{}) {}
 
 // SecurityEventCallback is a function that receives security-relevant events.
 // event: The type of event (e.g., "session_lifecycle")
@@ -106,6 +108,9 @@ type MultiplexedTransport interface {
 	SendCommand(id uuid.UUID) error
 	// SendPipelineData sends data associated with a specific pipeline.
 	SendPipelineData(id uuid.UUID, data []byte) error
+	// SendPipelineDataBatch sends multiple data slices for a pipeline in one
+	// transport operation (e.g. one HTTP POST with multiple <rsp:Stream> elements).
+	SendPipelineDataBatch(id uuid.UUID, dataSlices [][]byte) error
 }
 
 // State represents the current state of a RunspacePool.
@@ -131,14 +136,11 @@ const (
 )
 
 const (
-	// DefaultMaxFragmentSize is the default maximum size for PSRP message fragments.
-	// We use 300KB (307200) to maximize throughput.
-	// This fits comfortably within a 500KB WSMan envelope (standard on modern Windows) after Base64 encoding.
-	DefaultMaxFragmentSize = 307200
+	// DefaultMaxFragmentSize is the maximum encoded PSRP fragment size.
+	DefaultMaxFragmentSize = fragments.HeaderSize + fragments.MaxBlobSize
 
-	// DefaultMaxConcurrentHostCalls limits the number of concurrent host callback
-	// operations that can be processed. This prevents resource exhaustion under
-	// heavy callback load.
+	// DefaultMaxConcurrentHostCalls limits outstanding callbacks, including
+	// the callback currently executing.
 	DefaultMaxConcurrentHostCalls = 64
 )
 
@@ -184,8 +186,12 @@ type Pool struct {
 	maxRunspaces int
 
 	// Protocol state
-	fragmenter *fragments.Fragmenter
-	assembler  *fragments.Assembler
+	fragmentMu          sync.Mutex
+	fragmenter          *fragments.Fragmenter
+	sendSlot            chan struct{}
+	readMu              sync.Mutex
+	assembler           *fragments.Assembler
+	maxReassembledBytes int
 
 	// Negotiated capabilities
 	serverProtocolVersion  string
@@ -196,7 +202,7 @@ type Pool struct {
 	// Availability monitoring
 	availabilityMu          sync.RWMutex
 	availableRunspaces      int
-	availabilityCh          chan int
+	availabilityCh          chan struct{}
 	receivedAvailabilityMsg bool // Tracks if server sends RUNSPACE_AVAILABILITY messages
 
 	// Host callback handling
@@ -209,38 +215,35 @@ type Pool struct {
 
 	// Security logging (NIST SP 800-92)
 	securityCallback SecurityEventCallback
+	sessionCrypto    sessionCrypto
 
-	// Metadata
-	metadataCh chan *messages.Message
-
-	// Concurrency control
-	hostCallLimiter chan struct{}
+	hostCallsMu sync.Mutex
+	hostCalls   []hostCallJob
 
 	// Pipelines
 	pipelines sync.Map
 
 	// Channels for message processing
-	stateCh    chan State
-	outgoingCh chan *messages.Message
-	readyCh    chan struct{}
-	doneCh     chan struct{}
+	doneCh chan struct{}
 
 	// Lifecycle
 	ctx                 context.Context
 	cancel              context.CancelFunc
-	cleanupOnce         sync.Once
+	terminated          bool
 	cleanupError        error // Store the error that caused the breakdown
 	dispatchLoopStarted bool  // Track if dispatch loop has been started
 }
 
 // NewWithContext creates a new RunspacePool with the given context, transport, and ID.
-// The context is used for cancellation propagation - when the parent context is cancelled,
-// the pool's internal operations will also be cancelled.
+// The context is used for cancellation propagation - when the parent context is canceled,
+// the pool's internal operations will also be canceled.
+// Cancellation interrupts transports supporting contextual I/O or deadlines.
+// The caller must unblock a pending operation on a borrowed plain stream.
 // The pool starts in StateBeforeOpen.
 func NewWithContext(ctx context.Context, transport io.ReadWriter, id uuid.UUID) *Pool {
 	defaultHost := host.NewNullHost()
 	poolCtx, cancel := context.WithCancel(ctx)
-	return &Pool{
+	pool := &Pool{
 		id:                  id,
 		state:               StateBeforeOpen,
 		transport:           transport,
@@ -248,18 +251,17 @@ func NewWithContext(ctx context.Context, transport io.ReadWriter, id uuid.UUID) 
 		maxRunspaces:        1,
 		host:                defaultHost,
 		hostCallbackHandler: host.NewCallbackHandler(defaultHost),
-		metadataCh:          make(chan *messages.Message, 1),
-		hostCallLimiter:     make(chan struct{}, DefaultMaxConcurrentHostCalls),
 		fragmenter:          fragments.NewFragmenter(DefaultMaxFragmentSize),
-		assembler:           fragments.NewAssembler(),
-		stateCh:             make(chan State, 1),
-		outgoingCh:          make(chan *messages.Message, 100),
-		readyCh:             make(chan struct{}),
+		assembler:           fragments.NewOrderedAssembler(0),
+		maxReassembledBytes: fragments.DefaultMaxReassembledBytes,
+		sendSlot:            make(chan struct{}, 1),
 		doneCh:              make(chan struct{}),
 		ctx:                 poolCtx,
 		cancel:              cancel,
 		logger:              NoOpLogger{}, // Initialize with no-op logger to prevent panic
 	}
+	context.AfterFunc(poolCtx, func() { pool.handleTransportError(context.Cause(poolCtx)) })
+	return pool
 }
 
 // New creates a new RunspacePool with the given transport and ID.
@@ -271,6 +273,8 @@ func New(transport io.ReadWriter, id uuid.UUID) *Pool {
 
 // SetHost sets the host implementation for handling host callbacks.
 // This allows the caller to provide a custom Host implementation for interactive sessions.
+// A host may implement HandleHostCall(context.Context, *host.RemoteHostCall)
+// *host.RemoteHostResponse to receive cancellation for its callbacks.
 // Must be called before Open().
 func (p *Pool) SetHost(h host.Host) error {
 	p.mu.Lock()
@@ -278,6 +282,9 @@ func (p *Pool) SetHost(h host.Host) error {
 
 	if p.state != StateBeforeOpen {
 		return ErrInvalidState
+	}
+	if h == nil {
+		h = host.NewNullHost()
 	}
 	p.host = h
 	p.hostCallbackHandler = host.NewCallbackHandler(h)
@@ -361,14 +368,36 @@ func (p *Pool) State() State {
 	return p.state
 }
 
-// SetMessageID sets the current message ID sequence number.
-// This is useful when handshake messages were sent via an alternate path
-// (e.g., WSMan creationXml sends SESSION_CAPABILITY and INIT_RUNSPACEPOOL).
-// The next message sent will use id + 1.
+// SetMessageID restores the high-water mark of the pool's outbound object IDs.
+// The next ID allocated is greater than both id and the previous high-water mark.
 func (p *Pool) SetMessageID(id uint64) {
+	p.fragmentMu.Lock()
+	defer p.fragmentMu.Unlock()
+	p.fragmenter.SetObjectID(max(id, p.fragmenter.ObjectID()))
+}
+
+// CurrentMessageID reports the last allocated outbound object ID.
+func (p *Pool) CurrentMessageID() uint64 {
+	p.fragmentMu.Lock()
+	defer p.fragmentMu.Unlock()
+	return p.fragmenter.ObjectID()
+}
+
+// SetMaxReassembledBytes sets the aggregate pool-reader payload limit before opening.
+func (p *Pool) SetMaxReassembledBytes(size int) error {
+	if size <= 0 {
+		return errors.New("reassembly limit must be positive")
+	}
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.fragmenter.SetObjectID(id)
+	if p.state != StateBeforeOpen || p.dispatchLoopStarted {
+		return fmt.Errorf("%w: cannot set reassembly limit in state %s", ErrInvalidState, p.state)
+	}
+	p.maxReassembledBytes = size
+	p.assembler = fragments.NewOrderedAssembler(size)
+	return nil
 }
 
 // SetMinRunspaces sets the minimum number of runspaces in the pool.
@@ -407,59 +436,50 @@ func (p *Pool) SetMaxRunspaces(maxVal int) error {
 // It returns immediately if the condition is already met.
 // Returns an error if the context is canceled or the pool is not open.
 func (p *Pool) WaitForAvailability(ctx context.Context, minRunspaces int) error {
-	// Fast path: check if already satisfied
-	p.availabilityMu.RLock()
-	current := p.availableRunspaces
-	p.availabilityMu.RUnlock()
-
-	// Fail fast if pool not ready
-	state := p.State()
-	if state != StateOpened {
-		return fmt.Errorf("pool not opened (state: %s)", state)
-	}
-
-	if current >= minRunspaces {
-		p.logf("[WaitForAvailability] Fast path satisfied: have %d, need %d", current, minRunspaces)
-		return nil
-	}
-
-	p.logf("[WaitForAvailability] Slow path: have %d, need %d (waiting...)", current, minRunspaces)
-
-	// Slow path: wait for updates
-	p.availabilityMu.Lock()
-	// Re-check under write lock
-	if p.availableRunspaces >= minRunspaces {
-		p.availabilityMu.Unlock()
-		return nil
-	}
-
-	// Ensure channel exists
-	if p.availabilityCh == nil {
-		p.availabilityCh = make(chan int)
-	}
-	ch := p.availabilityCh
-	p.availabilityMu.Unlock()
-
 	for {
+		p.mu.RLock()
+		state := p.state
+		p.availabilityMu.Lock()
+		if p.availabilityCh == nil {
+			p.availabilityCh = make(chan struct{})
+		}
+		changed, count := p.availabilityCh, p.availableRunspaces
+		p.availabilityMu.Unlock()
+		p.mu.RUnlock()
+
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if state != StateOpened {
+			return fmt.Errorf("%w (state: %s)", ErrNotOpen, state)
+		}
+		if count >= minRunspaces {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
-			p.logf("[WaitForAvailability] Context cancelled/timed out: %v", ctx.Err())
 			return ctx.Err()
-		case count := <-ch:
-			// Note: We receive the new count from the channel.
-			// We don't need to lock to read it here.
-			if count >= minRunspaces {
-				return nil
-			}
-		case <-time.After(10 * time.Millisecond): // Small poll backup just in case
-			p.availabilityMu.RLock()
-			count := p.availableRunspaces
-			p.availabilityMu.RUnlock()
-			if count >= minRunspaces {
-				return nil
-			}
+		case <-p.ctx.Done():
+			return p.ctx.Err()
+		case <-changed:
 		}
 	}
+}
+
+// notifyAvailabilityLocked wakes waiters so each can recheck state and count.
+func (p *Pool) notifyAvailabilityLocked() {
+	if p.availabilityCh != nil {
+		close(p.availabilityCh)
+		p.availabilityCh = nil
+	}
+}
+
+func (p *Pool) updateAvailability(count int) {
+	p.availabilityMu.Lock()
+	p.receivedAvailabilityMsg = true
+	p.availableRunspaces = count
+	p.notifyAvailabilityLocked()
+	p.availabilityMu.Unlock()
 }
 
 // RunspaceUtilization returns current runspace usage statistics.
@@ -486,16 +506,15 @@ func (p *Pool) RunspaceUtilization() (available, total int) {
 // if the server hasn't sent any RUNSPACE_AVAILABILITY messages yet.
 // This should be called after giving the server adequate time to send messages.
 func (p *Pool) InitializeAvailabilityIfNeeded() {
+	p.mu.RLock()
+	maxRunspaces := p.maxRunspaces
+	p.mu.RUnlock()
 	p.availabilityMu.Lock()
-	defer p.availabilityMu.Unlock()
-
 	if !p.receivedAvailabilityMsg {
-		// Server doesn't send RUNSPACE_AVAILABILITY - assume full availability
-		p.mu.RLock()
-		p.availableRunspaces = p.maxRunspaces
-		p.mu.RUnlock()
-		p.logf("Server doesn't send RUNSPACE_AVAILABILITY - assuming %d available", p.availableRunspaces)
+		p.availableRunspaces = maxRunspaces
+		p.notifyAvailabilityLocked()
 	}
+	p.availabilityMu.Unlock()
 }
 
 // Open opens the runspace pool by performing the capability exchange and initialization.
@@ -507,170 +526,109 @@ func (p *Pool) InitializeAvailabilityIfNeeded() {
 //  4. Send INIT_RUNSPACEPOOL message
 //  5. Receive RUNSPACEPOOL_STATE message (Opened)
 //  6. Transition to StateOpened
-func (p *Pool) Open(ctx context.Context) error {
-	p.logf("[pool] Open called (state=%s)", p.state)
+func (p *Pool) Open(ctx context.Context) (err error) {
 	p.mu.Lock()
-	if p.state != StateBeforeOpen {
+	if state := p.state; state != StateBeforeOpen {
 		p.mu.Unlock()
-		if p.state == StateOpened || p.state == StateOpening {
+		switch state {
+		case StateOpened, StateOpening:
 			return ErrAlreadyOpen
-		}
-		if p.state == StateClosed {
+		case StateClosed:
 			return ErrClosed
-		}
-		if p.state == StateBroken {
+		case StateBroken:
 			return ErrBroken
+		default:
+			return fmt.Errorf("%w: cannot open from state %s", ErrInvalidState, state)
 		}
-		return fmt.Errorf("%w: cannot open from state %s", ErrInvalidState, p.state)
 	}
-
-	// Transition to Opening
 	p.setState(StateOpening)
 	p.mu.Unlock()
 
-	// Send SESSION_CAPABILITY
+	ctx, cancel := p.operationContext(ctx)
+	defer cancel()
+	defer func() {
+		if err != nil {
+			p.cleanup(StateBroken, err)
+		}
+	}()
+
+	// WSMan embeds both outbound messages in creationXml. Both transports
+	// must still receive a capability response before Opened.
 	if !p.SkipHandshakeSend {
 		if err := p.sendSessionCapability(ctx); err != nil {
-			p.setBroken()
 			return fmt.Errorf("send session capability: %w", err)
 		}
-
-		// Receive SESSION_CAPABILITY response
-		if err := p.receiveSessionCapability(ctx); err != nil {
-			p.setBroken()
-			return fmt.Errorf("receive session capability: %w", err)
-		}
 	}
-
-	// Send INIT_RUNSPACEPOOL
+	if err := p.receiveSessionCapability(ctx); err != nil {
+		return fmt.Errorf("receive session capability: %w", err)
+	}
 	if !p.SkipHandshakeSend {
 		if err := p.sendInitRunspacePool(ctx); err != nil {
-			p.setBroken()
 			return fmt.Errorf("send init runspace pool: %w", err)
 		}
-
-		// Wait for RUNSPACEPOOL_STATE response
-		if err := p.waitForOpened(ctx); err != nil {
-			p.setBroken()
-			return fmt.Errorf("wait for opened: %w", err)
-		}
-	} else {
-		// When using creationXml (WSMan), the handshake messages are sent in the
-		// Create request. However, the server still queues its response messages
-		// (SESSION_CAPABILITY reply + RUNSPACEPOOL_STATE=Opened) for us to receive.
-		// We must wait for these messages before transitioning to Opened state.
-		if err := p.waitForOpened(ctx); err != nil {
-			p.setBroken()
-			return fmt.Errorf("wait for opened (creationXml flow): %w", err)
-		}
-		// Don't start dispatchLoop for WSMan - it uses per-request HTTP, not
-		// a continuous connection like HvSocket. Pipeline execution handles
-		// message receiving via its own transport.
-		return nil
 	}
-
-	// Start message dispatch loop (only for normal handshake flow)
-	p.mu.Lock()
-	p.dispatchLoopStarted = true
-	p.mu.Unlock()
-	go p.dispatchLoop(p.ctx)
-
+	if err := p.waitForOpened(ctx, StateOpening, !p.SkipHandshakeSend); err != nil {
+		return fmt.Errorf("wait for opened: %w", err)
+	}
 	return nil
 }
 
-// Connect connects to an existing runspace pool (Reconnection).
-// It assumes the session capability exchange has happened or will happen similarly to Open,
-// but sends CONNECT_RUNSPACEPOOL instead of INIT_RUNSPACEPOOL.
-func (p *Pool) Connect(ctx context.Context) error {
-	p.logf("[pool] Connect called (state=%s)", p.state)
+// Connect reconnects to an existing runspace pool. The handshake uses the
+// caller's deadline, or a 30-second timeout if ctx has no deadline.
+func (p *Pool) Connect(ctx context.Context) (err error) {
 	p.mu.Lock()
 	if p.state != StateBeforeOpen {
 		p.mu.Unlock()
 		return ErrAlreadyOpen
 	}
-	p.state = StateConnecting
-	// NOTE: Do NOT overwrite p.ctx here. The pool's lifecycle context (created in NewWithContext)
-	// must remain intact for the dispatch loop. The passed ctx is only for the connect handshake.
+	p.setState(StateConnecting)
 	p.mu.Unlock()
 
-	// 1. Start message dispatch loop
-	// For reconnection, we typically expect the receive loop to handle incoming messages
-	p.StartDispatchLoop()
+	if _, ok := ctx.Deadline(); !ok {
+		var timeout context.CancelFunc
+		ctx, timeout = context.WithTimeout(ctx, 30*time.Second)
+		defer timeout()
+	}
+	ctx, cancel := p.operationContext(ctx)
+	defer cancel()
+	defer func() {
+		if err != nil {
+			p.cleanup(StateBroken, err)
+		}
+	}()
 
-	// 2. Send SESSION_CAPABILITY
-	if !p.SkipHandshakeSend {
+	if p.SkipHandshakeSend {
+		p.InitializeAvailabilityIfNeeded()
+		if err := p.finishOpening(ctx, StateConnecting, nil, true); err != nil {
+			return err
+		}
+	} else {
 		if err := p.sendSessionCapability(ctx); err != nil {
 			return fmt.Errorf("send session capability: %w", err)
 		}
-	}
-
-	// 3. Send CONNECT_RUNSPACEPOOL
-	// Payload is typically same as Init, or minimal.
-	// For now, we use the same Min/Max runspaces payload.
-	if !p.SkipHandshakeSend {
 		if err := p.sendConnectRunspacePool(ctx); err != nil {
 			return fmt.Errorf("send connect runspace pool: %w", err)
 		}
-
-		// 4. Wait for state to be Opened
-		// Since dispatchLoop is running, we wait for state transition via channel
-		// We add a timeout because some transports (HvSocket) might just hang if session doesn't exist.
-		timer := time.NewTimer(30 * time.Second)
-		defer timer.Stop()
-
-		for {
-			p.mu.RLock()
-			state := p.state
-			p.mu.RUnlock()
-
-			if state == StateOpened {
-				return nil
-			}
-			if state == StateBroken || state == StateClosed {
-				return ErrBroken
-			}
-
-			select {
-			case newState := <-p.stateCh:
-				if newState == StateOpened {
-					return nil
-				}
-				if newState == StateBroken || newState == StateClosed {
-					return ErrBroken
-				}
-			case <-timer.C:
-				return fmt.Errorf(
-					"connection timed out waiting for RUNSPACEPOOL_STATE " +
-						"(server might not support session persistence)")
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-p.doneCh:
-				return ErrClosed
-			}
+		if err := p.receiveSessionCapability(ctx); err != nil {
+			return fmt.Errorf("receive connect capability: %w", err)
+		}
+		if err := p.waitForOpened(ctx, StateConnecting, true); err != nil {
+			return fmt.Errorf("wait for connected pool: %w", err)
 		}
 	}
-
-	// For reconnection (SkipHandshakeSend=true), the pool is already opened on the server.
-	// We just need to transition our local state and start receiving.
-	p.mu.Lock()
-	p.setState(StateOpened)
-	p.mu.Unlock()
-
-	// Initialize availability for servers that don't send RUNSPACE_AVAILABILITY
-	// Give server a moment to send it
-	time.Sleep(200 * time.Millisecond)
-
-	p.availabilityMu.Lock()
-	if !p.receivedAvailabilityMsg {
-		// Server doesn't send RUNSPACE_AVAILABILITY - assume full availability
-		p.mu.RLock()
-		p.availableRunspaces = p.maxRunspaces
-		p.mu.RUnlock()
-		p.logf("Server doesn't send RUNSPACE_AVAILABILITY - assuming %d available", p.availableRunspaces)
-	}
-	p.availabilityMu.Unlock()
-
 	return nil
+}
+
+func (p *Pool) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	operation, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.ctx, cancel)
+	if p.ctx.Err() != nil {
+		cancel()
+	}
+	return operation, func() {
+		stop()
+		cancel()
+	}
 }
 
 // StartDispatchLoop starts the message dispatch loop.
@@ -679,11 +637,13 @@ func (p *Pool) Connect(ctx context.Context) error {
 func (p *Pool) StartDispatchLoop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.startDispatchLoopLocked()
+}
 
-	if p.dispatchLoopStarted {
-		return // Already started
+func (p *Pool) startDispatchLoopLocked() {
+	if p.dispatchLoopStarted || p.state != StateOpened {
+		return
 	}
-
 	p.dispatchLoopStarted = true
 	go p.dispatchLoop(p.ctx)
 }
@@ -692,37 +652,77 @@ func (p *Pool) StartDispatchLoop() {
 // This is used when reconnecting to an already-opened RunspacePool.
 func (p *Pool) ResumeOpened() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.state = StateOpened
-	// Security logging: Session Established
-	p.emitSecurityEventLocked("session_lifecycle", map[string]any{
-		"subtype":       "open",
-		"outcome":       "success",
+	if p.terminated || p.ctx.Err() != nil || p.state == StateOpened || p.state == StateClosing {
+		p.mu.Unlock()
+		return
+	}
+	notify := p.markOpenedLocked()
+	p.mu.Unlock()
+	notify()
+}
+
+func (p *Pool) markOpenedLocked() func() {
+	p.setState(StateOpened)
+	cb, logger := p.securityCallback, p.logger
+	details := map[string]any{
 		"pool_id":       p.id.String(),
 		"protocol_ver":  p.serverProtocolVersion,
 		"ps_version":    p.serverPSVersion,
 		"max_runspaces": p.negotiatedMaxRunspaces,
-	})
-	p.logger.Printf("RunspacePool %s opened successfully", p.id)
+	}
+	return func() {
+		notifySessionLifecycle(cb, "open", "success", details)
+		logger.Printf("RunspacePool %s opened successfully", p.id)
+	}
+}
+
+func (p *Pool) finishOpening(
+	ctx context.Context, expected State, stateInfo *runspacePoolStateInfo, startDispatch bool,
+) error {
+	p.mu.Lock()
+	if err := errors.Join(ctx.Err(), p.ctx.Err()); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	if p.state != expected {
+		state := p.state
+		p.mu.Unlock()
+		return fmt.Errorf("%w: cannot finish opening from state %s", ErrInvalidState, state)
+	}
+	p.negotiatedMinRunspaces = p.minRunspaces
+	p.negotiatedMaxRunspaces = p.maxRunspaces
+	if stateInfo != nil {
+		if stateInfo.MinRunspaces > 0 {
+			p.negotiatedMinRunspaces = stateInfo.MinRunspaces
+		}
+		if stateInfo.MaxRunspaces > 0 {
+			p.negotiatedMaxRunspaces = stateInfo.MaxRunspaces
+		}
+	}
+	notify := p.markOpenedLocked()
+	if startDispatch {
+		p.startDispatchLoopLocked()
+	}
+	p.mu.Unlock()
+	notify()
+	return nil
 }
 
 // AdoptPipeline registers an existing pipeline with the runspace pool.
 // This is used for recovering disconnected pipelines where the ID is known.
 // The pipeline must have been created with NewWithID.
 func (p *Pool) AdoptPipeline(pl *pipeline.Pipeline) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	_, err := p.registerPipeline(pl, true)
+	return err
+}
 
-	if p.state != StateOpened && p.state != StateConnecting {
-		return ErrNotOpen
+// Pipeline returns the active pipeline with the specified ID, if registered.
+func (p *Pool) Pipeline(id uuid.UUID) (*pipeline.Pipeline, bool) {
+	value, ok := p.pipelines.Load(id)
+	if !ok {
+		return nil, false
 	}
-
-	if _, exists := p.pipelines.Load(pl.ID()); exists {
-		return fmt.Errorf("pipeline %s already exists", pl.ID())
-	}
-
-	p.pipelines.Store(pl.ID(), pl)
-	return nil
+	return value.(*pipeline.Pipeline), true
 }
 
 // GetActivePipelineIDs returns the list of IDs for all currently tracked pipelines.
@@ -746,179 +746,231 @@ func (p *Pool) SetTransport(t io.ReadWriter) {
 	p.transport = t
 }
 
-// ProcessConnectResponse processes the PSRP response data from WSManConnectShellEx.
-// This data contains the server's response to our SESSION_CAPABILITY and CONNECT_RUNSPACEPOOL
-// messages that were piggybacked in the Connect request.
+// ProcessConnectResponse validates the PSRP messages in a WSMan connect response.
+// The pool becomes ready only after a complete, successful negotiation.
 func (p *Pool) ProcessConnectResponse(data []byte) error {
-	if len(data) == 0 {
-		return nil
+	p.mu.RLock()
+	limit := p.maxReassembledBytes
+	p.mu.RUnlock()
+	assembler := fragments.NewOrderedAssembler(limit)
+	reader := bytes.NewReader(data)
+	var reply connectReply
+	for reader.Len() > 0 {
+		msg, err := readMessage(reader, assembler)
+		if err != nil {
+			return fmt.Errorf("decode connect response: %w", err)
+		}
+		if validationErr := p.validateIncomingIdentity(msg); validationErr != nil {
+			return validationErr
+		}
+		if err := reply.read(msg); err != nil {
+			return err
+		}
 	}
+	if assembler.Pending() != 0 {
+		return fmt.Errorf("decode connect response: %w", fragments.ErrIncompleteMessage)
+	}
+	if reply.capability == nil || reply.maxRunspaces == 0 {
+		return fmt.Errorf("%w: incomplete connect negotiation", ErrProtocolViolation)
+	}
+	p.mu.Lock()
+	if err := p.ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	if p.state != StateBeforeOpen && p.state != StateConnecting {
+		state := p.state
+		p.mu.Unlock()
+		return fmt.Errorf("%w: cannot process connect response from state %s", ErrInvalidState, state)
+	}
+	p.serverProtocolVersion = reply.capability.ProtocolVersion
+	p.serverPSVersion = reply.capability.PSVersion
+	p.negotiatedMinRunspaces = reply.minRunspaces
+	p.negotiatedMaxRunspaces = reply.maxRunspaces
+	p.minRunspaces = reply.minRunspaces
+	p.maxRunspaces = reply.maxRunspaces
 
-	p.logf("[connect] Processing %d bytes of connect response data", len(data))
+	notify := p.markOpenedLocked()
+	p.mu.Unlock()
+	notify()
+	return nil
+}
 
-	// The response data contains PSRP fragments. We need to decode and process them.
-	// This typically includes:
-	// 1. SESSION_CAPABILITY response
-	// 2. CONNECT_RUNSPACEPOOL response (or RUNSPACEPOOL_STATE indicating Opened)
+type connectReply struct {
+	capability   *capabilityData
+	minRunspaces int
+	maxRunspaces int
+}
 
-	// Feed the data through the fragment assembler
-	offset := 0
-	for offset < len(data) {
-		// Check if we have enough data for a fragment header
-		if offset+fragments.HeaderSize > len(data) {
-			break
+func (r *connectReply) read(msg *messages.Message) error {
+	if r.capability == nil && msg.Type != messages.MessageTypeSessionCapability {
+		return fmt.Errorf("%w: expected SESSION_CAPABILITY, got %v", ErrProtocolViolation, msg.Type)
+	}
+	switch msg.Type {
+	case messages.MessageTypeSessionCapability:
+		if r.capability != nil {
+			return fmt.Errorf("%w: duplicate SESSION_CAPABILITY", ErrProtocolViolation)
 		}
-
-		// Get blob length from header
-		blobLen := binary.BigEndian.Uint32(data[offset+17 : offset+21])
-		fragLen := fragments.HeaderSize + int(blobLen)
-
-		if offset+fragLen > len(data) {
-			return fmt.Errorf("incomplete fragment at offset %d", offset)
-		}
-
-		// Decode fragment
-		frag, err := fragments.Decode(data[offset : offset+fragLen])
+		capability, err := parseCapabilityData(msg.Data)
 		if err != nil {
-			return fmt.Errorf("decode fragment at offset %d: %w", offset, err)
+			return fmt.Errorf("parse connect capability: %w", err)
 		}
-
-		// Assemble message
-		complete, msgData, err := p.assembler.Add(frag)
+		if !strings.HasPrefix(capability.ProtocolVersion, "2.") {
+			return fmt.Errorf("%w: unsupported connect protocol version %q", ErrProtocolViolation, capability.ProtocolVersion)
+		}
+		r.capability = capability
+	case messages.MessageTypeRunspacePoolInitData:
+		if r.maxRunspaces != 0 {
+			return fmt.Errorf("%w: duplicate RUNSPACEPOOL_INIT_DATA", ErrProtocolViolation)
+		}
+		var err error
+		r.minRunspaces, r.maxRunspaces, err = parseConnectInitData(msg.Data)
+		return err
+	case messages.MessageTypeRunspacePoolState:
+		state, err := parseRunspacePoolState(msg.Data)
 		if err != nil {
-			return fmt.Errorf("assemble fragment: %w", err)
+			return fmt.Errorf("parse connect state: %w", err)
 		}
+		if state.State != messages.RunspacePoolStateOpened {
+			return fmt.Errorf("%w: connect returned pool state %d", ErrProtocolViolation, state.State)
+		}
+	case messages.MessageTypeApplicationPrivate:
+		// Application private data is opaque to the protocol.
+	default:
+		return fmt.Errorf("%w: unexpected connect response type %v", ErrProtocolViolation, msg.Type)
+	}
+	return nil
+}
 
-		if complete {
-			// Decode and process message
-			msg, err := messages.Decode(msgData)
-			if err != nil {
-				p.logWarn("[connect] Warning: failed to decode message: %v", err)
-			} else {
-				p.logf("[connect] Received message type=0x%08X", uint32(msg.Type))
-				// We can optionally process these messages, but for connect
-				// we mainly care that they don't error - the state is set
-				// to Opened by ResumeOpened() regardless.
+// ReceiveApplicationPrivateData completes the shell-level Receive following
+// WSMan Connect (MS-PSRP 4.1.2). The application payload is opaque.
+func (p *Pool) ReceiveApplicationPrivateData(ctx context.Context) ([]byte, error) {
+	if p.State() != StateOpened {
+		return nil, ErrNotOpen
+	}
+	ctx, cancel := p.operationContext(ctx)
+	defer cancel()
+	msg, err := p.receiveMessage(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("receive application private data: %w", err)
+	}
+	if err := p.validateIncomingIdentity(msg); err != nil {
+		return nil, err
+	}
+	if msg.Type != messages.MessageTypeApplicationPrivate {
+		return nil, fmt.Errorf("%w: expected application private data for reconnected pool", ErrProtocolViolation)
+	}
+	return msg.Data, nil
+}
+
+func parseConnectInitData(data []byte) (minRunspaces, maxRunspaces int, err error) {
+	deser := serialization.NewDeserializer()
+	defer deser.Close()
+	objs, err := deser.Deserialize(data)
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse connect initialization: %w", err)
+	}
+	if len(objs) == 1 {
+		if obj, ok := objs[0].(*serialization.PSObject); ok {
+			minVal, minOK := psProperty[int32](obj, "MinRunspaces")
+			maxVal, maxOK := psProperty[int32](obj, "MaxRunspaces")
+			if minOK && maxOK && minVal > 0 && maxVal >= minVal {
+				return int(minVal), int(maxVal), nil
 			}
 		}
-
-		offset += fragLen
 	}
-
-	return nil
+	return 0, 0, fmt.Errorf("%w: invalid runspace counts in connect initialization", ErrProtocolViolation)
 }
 
 // Disconnect disconnects the transport without closing the runspace pool on the server.
 // This allows the session to remain alive for later reconnection.
 func (p *Pool) Disconnect() error {
 	p.mu.Lock()
-	if p.state != StateOpened {
+	if state := p.state; state != StateOpened {
 		p.mu.Unlock()
-		return fmt.Errorf("cannot disconnect from state %s", p.state)
+		return fmt.Errorf("cannot disconnect from state %s", state)
 	}
 	// Transition to Disconnected
 	p.setState(StateDisconnected)
+	transport := p.transport
 	p.mu.Unlock()
 
-	// Close the transport explicitly. This stops the dispatch loop (read error).
-	// We do NOT send a CLOSE message.
-	if closer, ok := p.transport.(io.Closer); ok {
+	p.pipelines.Range(func(_, value any) bool {
+		value.(*pipeline.Pipeline).Cancel()
+		return true
+	})
+	// Closing the transport stops the physical reader without sending a PSRP close message.
+	if closer, ok := transport.(io.Closer); ok {
 		return closer.Close()
 	}
 	return nil
 }
 
-// Close closes the runspace pool.
-// Transitions from Opened → Closing → (wait) → Closed.
+// Close closes the runspace pool. A transport that implements CloseRunspace
+// owns the remote close exchange. Other transports are closed by their caller.
 func (p *Pool) Close(ctx context.Context) error {
-	p.logf("[pool] Close called")
 	p.mu.Lock()
-	currentState := p.state
-
-	// Already closed or closing
-	if currentState == StateClosed || currentState == StateClosing {
+	switch p.state {
+	case StateClosed:
+		err := p.cleanupError
+		p.mu.Unlock()
+		return err
+	case StateBroken:
 		p.mu.Unlock()
 		return nil
-	}
-
-	// Can't close if not opened
-	if currentState != StateOpened {
+	case StateClosing:
 		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot close from state %s", ErrInvalidState, currentState)
-	}
-
-	// Transition to Closing
-	p.setState(StateClosing)
-	p.mu.Unlock()
-
-	// Send RUNSPACEPOOL_STATE (Closed) message
-	// MS-PSRP 3.1.5.3.14: Client MUST send RUNSPACEPOOL_STATE with State=Closed(4)
-	closeData := []byte(fmt.Sprintf(
-		`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><I32>%d</I32></Objs>`,
-		messages.RunspacePoolStateClosed))
-
-	// We ignore errors here because we are closing anyway, and the underlying transport
-	// might already be closed or broken.
-	// NewRunspacePoolStateMessage helper creates the message.
-	// Note: We ignore the second argument of NewRunspacePoolStateMessage as it's not used in header.
-	closeMsg := messages.NewRunspacePoolStateMessage(p.id, messages.RunspacePoolStateClosed, closeData)
-	_ = p.sendMessage(ctx, closeMsg)
-
-	// Wait for server to acknowledge and close (via dispatchLoop -> cleanup)
-	// Or timeout if server is unresponsive
-	// We use a very short timeout (100ms) because for OutOfProcess transports,
-	// the server often doesn't ack cleanly, and we don't want to make the user wait.
-	// The backend.Close() will handle the actual resource cleanup (socket close/process kill).
-	p.logf("[pool] Waiting for server Clean close (timeout 100ms)...")
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
-
-	select {
-	case <-p.doneCh:
-		// Clean exit triggered by server response
-		p.logInfo("[pool] Server acknowledged close (Clean)")
-	case <-timer.C:
-		// Timeout - force clean up locally
-		p.logWarn("[pool] Timeout waiting for server close")
+		select {
+		case <-p.doneCh:
+			p.mu.RLock()
+			err := p.cleanupError
+			p.mu.RUnlock()
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	case StateOpened:
+		p.setState(StateClosing)
+	case StateOpening, StateConnecting, StateDisconnected:
+		p.setState(StateClosing)
+		p.mu.Unlock()
 		p.cleanup(StateClosed, nil)
-	case <-ctx.Done():
-		// Context cancelled - force cleanup might be needed or just exit
-		p.logf("[pool] Context cancelled during close")
-		p.cleanup(StateClosed, ctx.Err())
+		return nil
+	default:
+		state := p.state
+		p.mu.Unlock()
+		return fmt.Errorf("%w: cannot close from state %s", ErrInvalidState, state)
 	}
-
-	// cleanup() handles state transition and doneCh closing.
-	// We also need to cancel the context to stop any background workers.
-	p.mu.Lock()
-	p.cancel()
+	transport := p.transport
 	p.mu.Unlock()
 
-	return nil
-}
-
-// setState transitions to a new state (caller must hold lock).
-func (p *Pool) setState(newState State) {
-	oldState := p.state
-	p.state = newState
-
-	// Non-blocking notification
-	select {
-	case p.stateCh <- newState:
-	default:
+	err := ctx.Err()
+	if closer, ok := transport.(interface {
+		CloseRunspace(context.Context, uuid.UUID) error
+	}); ok && err == nil {
+		closeCtx, cancel := p.operationContext(ctx)
+		defer cancel()
+		if closeErr := closer.CloseRunspace(closeCtx, p.id); closeErr != nil {
+			err = fmt.Errorf("close remote runspace: %w", closeErr)
+		}
 	}
-
-	_ = oldState // For future logging/debugging
+	p.cleanup(StateClosed, err)
+	<-p.doneCh
+	p.mu.RLock()
+	firstErr := p.cleanupError
+	p.mu.RUnlock()
+	if firstErr == nil {
+		return err
+	}
+	return firstErr
 }
 
-// setBroken transitions the pool to the Broken state.
-// Can be called from any state. This is used during the Open sequence
-// when an error occurs before dispatchLoop is running.
-func (p *Pool) setBroken() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.setState(StateBroken)
-	// Note: doneCh is not closed here because it's only closed by handleTransportError
-	// when dispatchLoop is running. During Open(), the caller handles cleanup.
+// setState transitions to a new state (caller must hold p.mu).
+func (p *Pool) setState(newState State) {
+	p.state = newState
+	p.availabilityMu.Lock()
+	p.notifyAvailabilityLocked()
+	p.availabilityMu.Unlock()
 }
 
 // sendSessionCapability sends the SESSION_CAPABILITY message to the server.
@@ -959,7 +1011,7 @@ func (p *Pool) receiveSessionCapability(ctx context.Context) error {
 	}
 
 	// Check if protocol version is compatible (we support 2.x)
-	if len(caps.ProtocolVersion) < 2 || caps.ProtocolVersion[0] != '2' {
+	if !strings.HasPrefix(caps.ProtocolVersion, "2.") {
 		return fmt.Errorf(
 			"%w: incompatible protocol version: server=%s, client=2.3", ErrProtocolViolation, caps.ProtocolVersion)
 	}
@@ -975,22 +1027,12 @@ func (p *Pool) receiveSessionCapability(ctx context.Context) error {
 
 // sendConnectRunspacePool sends the CONNECT_RUNSPACEPOOL message (blocking).
 func (p *Pool) sendConnectRunspacePool(ctx context.Context) error {
-	p.mu.RLock()
-	minRunspaces := p.minRunspaces
-	maxRunspaces := p.maxRunspaces
-	p.mu.RUnlock()
+	return p.sendMessage(ctx, p.createConnectRunspacePoolMessage())
+}
 
-	// Reuse the same payload structure as INIT_RUNSPACEPOOL
-	// MS-PSRP 3.1.5.3.3 says we should validate RunspacePoolID.
-	// We send the same Min/Max params.
-	xmlData := p.createRunspacePoolInitXML(minRunspaces, maxRunspaces)
-
-	// Create CONNECT_RUNSPACEPOOL message using the builder from messages package
-	// Note: We need to pass the payload as []byte
-	msg := messages.NewConnectRunspacePool(p.id, []byte(xmlData))
-
-	// We rely on sendMessage to handle ID generation
-	return p.sendMessage(ctx, msg)
+func (p *Pool) createConnectRunspacePoolMessage() *messages.Message {
+	// Omitting counts requests the existing minimum and maximum.
+	return messages.NewConnectRunspacePool(p.id, []byte(`<S></S>`))
 }
 
 // sendInitRunspacePool sends the INIT_RUNSPACEPOOL message to the server.
@@ -1000,77 +1042,43 @@ func (p *Pool) sendInitRunspacePool(ctx context.Context) error {
 	maxRunspaces := p.maxRunspaces
 	p.mu.RUnlock()
 
-	msg := p.createInitRunspacePoolMessage(minRunspaces, maxRunspaces)
+	msg, err := p.createInitRunspacePoolMessage(minRunspaces, maxRunspaces)
+	if err != nil {
+		return err
+	}
 	return p.sendMessage(ctx, msg)
 }
 
-func (p *Pool) createInitRunspacePoolMessage(minRunspaces, maxRunspaces int) *messages.Message {
-	initData := p.createRunspacePoolInitXML(minRunspaces, maxRunspaces)
-	return messages.NewInitRunspacePool(p.id, []byte(initData))
-}
-
-func (p *Pool) createRunspacePoolInitXML(minRunspaces, maxRunspaces int) string {
-	// Build INIT_RUNSPACEPOOL XML manually to match exact PowerShell format
-	// Per MS-PSRP, this uses <MS> (MemberSet) format, not <Props>
-	// ApplicationArguments is required per server error "Remoting data is missing ApplicationArguments property"
-	return fmt.Sprintf(`<Obj RefId="0"><MS>`+
-		`<I32 N="MinRunspaces">%d</I32>`+
-		`<I32 N="MaxRunspaces">%d</I32>`+
-		`<Obj N="PSThreadOptions" RefId="1">`+
-		`<TN RefId="0"><T>System.Management.Automation.Runspaces.PSThreadOptions</T>`+
-		`<T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN>`+
-		`<ToString>Default</ToString><I32>0</I32></Obj>`+
-		`<Obj N="ApartmentState" RefId="2">`+
-		`<TN RefId="1"><T>System.Threading.ApartmentState</T>`+
-		`<T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN>`+
-		`<ToString>Unknown</ToString><I32>2</I32></Obj>`+
-		`<Obj N="HostInfo" RefId="3"><MS>`+
-		`<B N="_isHostNull">true</B>`+
-		`<B N="_isHostUINull">true</B>`+
-		`<B N="_isHostRawUINull">true</B>`+
-		`<B N="_useRunspaceHost">true</B>`+
-		`</MS></Obj>`+
-		`<Nil N="ApplicationArguments"/>`+
-		`<Obj N="ApplicationPrivateData" RefId="4"><MS>`+
-		`<B N="PSVersionTable">true</B>`+
-		`</MS></Obj>`+
-		`</MS></Obj>`, minRunspaces, maxRunspaces)
-}
-
-// GetCommandMetadata queries the server for information about available commands.
-// names allows filtering by wildcards (e.g., "*Process", "Get-*"). If empty, returns all commands.
-func (p *Pool) GetCommandMetadata(ctx context.Context, names []string) ([]*objects.CommandMetadata, error) {
-	if p.state != StateOpened {
-		return nil, ErrNotOpen
+func (p *Pool) createInitRunspacePoolMessage(minRunspaces, maxRunspaces int) (*messages.Message, error) {
+	if minRunspaces < 1 || minRunspaces > math.MaxInt32 || maxRunspaces < 1 || maxRunspaces > math.MaxInt32 {
+		return nil, fmt.Errorf("runspace counts out of range: minimum %d, maximum %d", minRunspaces, maxRunspaces)
 	}
-
-	// Default to * if no names provided
-	if len(names) == 0 {
-		names = []string{"*"}
-	}
-
-	// Serialize the request (list of strings)
+	h := p.Host()
+	_, nullHost := h.(*host.NullHost)
+	hostInfo := serialization.HostInfoToPSObject(&objects.HostInfo{
+		IsHostNull:      nullHost,
+		IsHostUINull:    nullHost || h.UI() == nil,
+		IsHostRawUINull: true,
+	})
 	serializer := serialization.NewSerializer()
-	data, err := serializer.SerializeRaw(names)
+	defer serializer.Close()
+	initData, err := serializer.SerializeRaw(&serialization.PSObject{Members: map[string]any{
+		"MinRunspaces": int32(minRunspaces),
+		"MaxRunspaces": int32(maxRunspaces),
+		"PSThreadOptions": &serialization.PSRPEnum{
+			Type: "System.Management.Automation.Runspaces.PSThreadOptions", Value: 0, ToString: "Default",
+		},
+		"ApartmentState": &serialization.PSRPEnum{
+			Type: "System.Threading.ApartmentState", Value: 2, ToString: "Unknown",
+		},
+		"HostInfo":               hostInfo,
+		"ApplicationArguments":   nil,
+		"ApplicationPrivateData": &serialization.PSObject{Members: map[string]any{"PSVersionTable": true}},
+	}})
 	if err != nil {
-		return nil, fmt.Errorf("serialize metadata request: %w", err)
+		return nil, fmt.Errorf("serialize runspace pool initialization: %w", err)
 	}
-
-	// Send GET_COMMAND_METADATA message
-	msg := messages.NewGetCommandMetadata(p.id, data)
-	if err := p.sendMessage(ctx, msg); err != nil {
-		return nil, fmt.Errorf("send metadata request: %w", err)
-	}
-
-	// Wait for reply
-	select {
-	case reply := <-p.metadataCh:
-		return parseCommandMetadata(reply.Data)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.doneCh:
-		return nil, ErrClosed
-	}
+	return messages.NewInitRunspacePool(p.id, initData), nil
 }
 
 // SendGetAvailableRunspaces sends a GET_AVAILABLE_RUNSPACES query.
@@ -1094,60 +1102,9 @@ func (p *Pool) AvailableRunspaces() int {
 	return p.availableRunspaces
 }
 
-// parseCommandMetadata parses the CLIXML command metadata from a GET_COMMAND_METADATA_REPLY message.
-func parseCommandMetadata(data []byte) ([]*objects.CommandMetadata, error) {
-	deser := serialization.NewDeserializer()
-	objs, err := deser.Deserialize(data)
-	if err != nil {
-		return nil, fmt.Errorf("deserialize metadata: %w", err)
-	}
-
-	var results []*objects.CommandMetadata
-
-	for _, obj := range objs {
-		// Expecting PSObjects representing CommandMetadata
-		psObj, ok := obj.(*serialization.PSObject)
-		if !ok {
-			// Might be a primitive if the server returns weird data, but usually objects
-			continue
-		}
-
-		meta := &objects.CommandMetadata{}
-		if name, ok := psObj.Properties["Name"].(string); ok {
-			meta.Name = name
-		}
-
-		// CommandType is often int or enum
-		if ct, ok := psObj.Properties["CommandType"].(int32); ok {
-			meta.CommandType = int(ct)
-		} else if ct, ok := psObj.Properties["CommandType"].(int); ok {
-			meta.CommandType = ct
-		}
-
-		// Parameters (Dictionary)
-		if params, ok := psObj.Properties["Parameters"].(map[string]interface{}); ok {
-			meta.Parameters = make(map[string]objects.ParameterMetadata)
-			for pname, pval := range params {
-				// Each value in the dictionary is usually a ParameterMetadata object
-				pm := objects.ParameterMetadata{Name: pname}
-				if innerPSObj, ok := pval.(*serialization.PSObject); ok {
-					if t, ok := innerPSObj.Properties["ParameterType"].(string); ok {
-						pm.Type = t
-					}
-				}
-				meta.Parameters[pname] = pm
-			}
-		}
-
-		results = append(results, meta)
-	}
-
-	return results, nil
-}
-
 // waitForOpened waits for the RUNSPACEPOOL_STATE message indicating the pool is opened.
 // The server may send RUNSPACEPOOL_INIT_DATA (ApplicationPrivate) before RUNSPACEPOOL_STATE.
-func (p *Pool) waitForOpened(ctx context.Context) error {
+func (p *Pool) waitForOpened(ctx context.Context, expected State, startDispatch bool) error {
 	for {
 		msg, err := p.receiveMessageWithHostCallbacks(ctx)
 		if err != nil {
@@ -1179,22 +1136,7 @@ func (p *Pool) waitForOpened(ctx context.Context) error {
 				return fmt.Errorf("%w: expected state Opened, got %d", ErrInvalidState, stateInfo.State)
 			}
 
-			// Store negotiated runspace counts if provided
-			p.mu.Lock()
-			if stateInfo.MinRunspaces > 0 {
-				p.negotiatedMinRunspaces = stateInfo.MinRunspaces
-			} else {
-				p.negotiatedMinRunspaces = p.minRunspaces
-			}
-			if stateInfo.MaxRunspaces > 0 {
-				p.negotiatedMaxRunspaces = stateInfo.MaxRunspaces
-			} else {
-				p.negotiatedMaxRunspaces = p.maxRunspaces
-			}
-			p.setState(StateOpened)
-			p.mu.Unlock()
-
-			return nil
+			return p.finishOpening(ctx, expected, stateInfo, startDispatch)
 
 		default:
 			return fmt.Errorf("%w: expected RUNSPACEPOOL_STATE, got %v", ErrProtocolViolation, msg.Type)
@@ -1207,378 +1149,434 @@ func (p *Pool) SendMessage(ctx context.Context, msg *messages.Message) error {
 	return p.sendMessage(ctx, msg)
 }
 
+// SendMessages sends multiple PSRP messages, batching them into a single
+// transport operation when supported (implements pipeline.Transport).
+func (p *Pool) SendMessages(ctx context.Context, msgs []*messages.Message) error {
+	return p.sendMessages(ctx, msgs)
+}
+
 // CreatePipeline creates a new pipeline in the runspace pool.
 // Note: For creationXml flow, call StartDispatchLoop() after configuring the transport.
 func (p *Pool) CreatePipeline(command string) (*pipeline.Pipeline, error) {
-	p.mu.RLock()
-	if p.state != StateOpened {
-		p.mu.RUnlock()
-		return nil, ErrNotOpen
-	}
-	logger := p.slogLogger
-	p.mu.RUnlock()
-
-	pl := pipeline.New(p, p.id, command)
-	if logger != nil {
-		pl.SetSlogLogger(logger)
-	}
-	p.pipelines.Store(pl.ID(), pl)
-
-	// If the transport supports MultiplexedTransport (e.g. OutOfProcess),
-	// we must send a Command creation packet before any pipeline data.
-	if mux, ok := p.transport.(MultiplexedTransport); ok {
-		if err := mux.SendCommand(pl.ID()); err != nil {
-			p.pipelines.Delete(pl.ID())
-			return nil, fmt.Errorf("send command creation: %w", err)
-		}
-	}
-
-	// Start a monitoring goroutine to remove the pipeline when it's done
-	// Also listens to pool's done channel to avoid goroutine leak if pool is closed
-	go func() {
-		defer p.pipelines.Delete(pl.ID())
-		select {
-		case <-pl.Done():
-		case <-p.doneCh:
-			// If pool is closed, cancel the pipeline
-			pl.Cancel()
-		case <-p.ctx.Done(): // Also respect the pool's context cancellation
-			pl.Cancel()
-		}
-	}()
-
-	return pl, nil
+	return p.createPipeline(p.ctx, pipeline.New(p, p.id, command))
 }
 
 // CreatePipelineBuilder creates a new pipeline builder in the runspace pool.
-// This allows constructing a pipeline with multiple commands or specific options (e.g. IsScript=false).
 func (p *Pool) CreatePipelineBuilder() (*pipeline.Pipeline, error) {
-	p.mu.Lock()
+	return p.createPipeline(p.ctx, pipeline.NewBuilder(p, p.id))
+}
 
-	if p.state != StateOpened {
-		p.mu.Unlock()
+func (p *Pool) createPipeline(ctx context.Context, pl *pipeline.Pipeline) (*pipeline.Pipeline, error) {
+	transport, err := p.registerPipeline(pl, false)
+	if err != nil {
+		pl.Fail(err)
+		return nil, err
+	}
+	if err := sendCommand(ctx, transport, pl.ID()); err != nil {
+		err = fmt.Errorf("send command creation: %w", err)
+		pl.Fail(err)
+		return nil, err
+	}
+
+	if err := pl.Context().Err(); err != nil {
+		return nil, pl.Wait()
+	}
+	return pl, nil
+}
+
+func sendCommand(ctx context.Context, transport io.ReadWriter, id uuid.UUID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mux, ok := transport.(interface {
+		SendCommandContext(context.Context, uuid.UUID) error
+	}); ok {
+		return mux.SendCommandContext(ctx, id)
+	}
+	if mux, ok := transport.(interface{ SendCommand(uuid.UUID) error }); ok {
+		return mux.SendCommand(id)
+	}
+	return nil
+}
+
+// SignalPipeline asks the owning transport to stop one command.
+func (p *Pool) SignalPipeline(ctx context.Context, id uuid.UUID) error {
+	p.mu.RLock()
+	transport, state := p.transport, p.state
+	p.mu.RUnlock()
+	if state != StateOpened {
+		return ErrNotOpen
+	}
+	signaler, ok := transport.(interface {
+		SignalPipeline(context.Context, uuid.UUID) error
+	})
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	ctx, cancel := p.operationContext(ctx)
+	defer cancel()
+	return signaler.SignalPipeline(ctx, id)
+}
+
+func (p *Pool) registerPipeline(pl *pipeline.Pipeline, allowConnecting bool) (io.ReadWriter, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	stateAllowsRegistration := p.state == StateOpened || (allowConnecting && p.state == StateConnecting)
+	if !stateAllowsRegistration || p.ctx.Err() != nil {
 		return nil, ErrNotOpen
 	}
-	logger := p.slogLogger
-	p.mu.Unlock()
-
-	pl := pipeline.NewBuilder(p, p.id)
-	if logger != nil {
-		pl.SetSlogLogger(logger)
+	if err := pl.Context().Err(); err != nil {
+		return nil, err
 	}
-	p.pipelines.Store(pl.ID(), pl)
+	if _, exists := p.pipelines.LoadOrStore(pl.ID(), pl); exists {
+		return nil, fmt.Errorf("pipeline %s already exists", pl.ID())
+	}
+	if p.slogLogger != nil {
+		pl.SetSlogLogger(p.slogLogger)
+	}
+	stop := context.AfterFunc(p.ctx, pl.Cancel)
+	pl.OnDone(func() {
+		p.pipelines.CompareAndDelete(pl.ID(), pl)
+		stop()
+	})
+	return p.transport, nil
+}
 
-	// If the transport supports MultiplexedTransport (e.g. OutOfProcess),
-	// we must send a Command creation packet before any pipeline data.
-	if mux, ok := p.transport.(MultiplexedTransport); ok {
-		if err := mux.SendCommand(pl.ID()); err != nil {
-			p.pipelines.Delete(pl.ID())
-			return nil, fmt.Errorf("send command creation: %w", err)
+func canDispatch(state State) bool {
+	return state != StateClosed && state != StateBroken && state != StateDisconnected
+}
+
+func (p *Pool) validateIncomingIdentity(msg *messages.Message) error {
+	if msg.Destination != messages.DestinationClient {
+		return fmt.Errorf("%w: server message %#x has destination %d", ErrProtocolViolation, msg.Type, msg.Destination)
+	}
+	// PowerShell may use a zero runspace ID for capability and session keys.
+	zeroSessionID := msg.RunspaceID == uuid.Nil && (msg.Type == messages.MessageTypeSessionCapability ||
+		msg.Type == messages.MessageTypeEncryptedSessionKey || msg.Type == messages.MessageTypePublicKeyRequest)
+	if !zeroSessionID && msg.RunspaceID != p.id {
+		return fmt.Errorf("%w: server message %#x belongs to a different pool", ErrProtocolViolation, msg.Type)
+	}
+	switch msg.Type {
+	case messages.MessageTypeSessionCapability, messages.MessageTypeRunspacePoolState,
+		messages.MessageTypeApplicationPrivate, messages.MessageTypeRunspacePoolInitData,
+		messages.MessageTypeRunspaceAvailability, messages.MessageTypeRunspaceHostCall,
+		messages.MessageTypeUserEvent, messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
+		if msg.PipelineID != uuid.Nil {
+			return fmt.Errorf("%w: pool message %#x has a pipeline ID", ErrProtocolViolation, msg.Type)
+		}
+	case messages.MessageTypePipelineState, messages.MessageTypePipelineOutput,
+		messages.MessageTypeErrorRecord, messages.MessageTypeWarningRecord, messages.MessageTypeDebugRecord,
+		messages.MessageTypeVerboseRecord, messages.MessageTypeProgressRecord, messages.MessageTypeInformationRecord,
+		messages.MessageTypePipelineHostCall:
+		if msg.PipelineID == uuid.Nil {
+			return fmt.Errorf("%w: pipeline message %#x has no pipeline ID", ErrProtocolViolation, msg.Type)
 		}
 	}
-
-	// Start a monitoring goroutine to remove the pipeline when it's done
-	// Also listens to pool's done channel to avoid goroutine leak if pool is closed
-	go func() {
-		defer p.pipelines.Delete(pl.ID())
-		select {
-		case <-pl.Done():
-		case <-p.doneCh:
-			// If pool is closed, cancel the pipeline
-			pl.Cancel()
-		case <-p.ctx.Done(): // Also respect the pool's context cancellation
-			pl.Cancel()
-		}
-	}()
-
-	return pl, nil
+	return nil
 }
 
 // dispatchLoop processes incoming messages and routes them to pipelines.
 func (p *Pool) dispatchLoop(ctx context.Context) {
-	for {
-		// Check if closed
-		p.mu.RLock()
-		state := p.state
-		p.mu.RUnlock()
-		if state == StateClosed || state == StateBroken {
-			return
-		}
-
+	for canDispatch(p.State()) {
 		msg, err := p.receiveMessage(ctx)
 		if err != nil {
-			// Check for context cancellation (normal shutdown)
-			if ctx.Err() != nil {
-				p.logf("[dispatch] exiting: context cancelled")
+			if !canDispatch(p.State()) {
 				return
 			}
-
-			// Check for transient errors that shouldn't break the pool
-			// EOF can happen when there's no more data but pool is still valid
-			if errors.Is(err, io.EOF) ||
-				errors.Is(err, context.Canceled) ||
-				errors.Is(err, context.DeadlineExceeded) ||
-				isTimeoutError(err) {
-				p.logWarn("[dispatch] transient error: %v", err)
-				// Check if we should continue or exit
-				p.mu.RLock()
-				// If we are closed, broken, OR disconnected, we stop.
-				// Disconnected state implies we expect the transport to die.
-				shouldExit := p.state == StateClosed || p.state == StateBroken || p.state == StateDisconnected
-				p.mu.RUnlock()
-				if shouldExit {
-					p.logf("[dispatch] exiting: pool state suggests stop (state=%v)", p.state)
-					return
-				}
-				// Transient error, continue polling?
-				// If "context canceled" loop continues forever if context is not p.ctx?
-				// p.ctx drives the loop? No, p.ctx is cancelling on Close.
-				// But Disconnect() does NOT cancel p.ctx.
-				// So we rely on "state" check.
-
-				// However, "read fragment header: context canceled" likely comes from p.ctx cancellation?
-				// If p.ctx is canceled, we should return.
-				if ctx.Err() != nil {
-					return
-				}
-
-				// If error is "closed network connection", prevent loop.
-				if isClosedNetworkError(err) {
-					return
-				}
-
+			if ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && isTimeoutError(err) {
 				continue
 			}
-
-			// Fatal transport error - transition to broken state
-			p.logError("[dispatch] fatal error: %v", err)
-			p.handleTransportError(err)
+			if p.finishCleanup(StateBroken, err, true) {
+				p.logError("[dispatch] fatal error (%T)", err)
+			}
 			return
 		}
-
+		if validationErr := p.validateIncomingIdentity(msg); validationErr != nil {
+			p.handleTransportError(validationErr)
+			return
+		}
 		p.logf("[dispatch] received message type=0x%08X pipeline=%s", uint32(msg.Type), msg.PipelineID)
-
-		// Dispatch based on PipelineID
 		if msg.PipelineID != uuid.Nil {
-			val, exists := p.pipelines.Load(msg.PipelineID)
-
-			if exists {
-				pl := val.(*pipeline.Pipeline)
-				p.logf("[dispatch] routing to pipeline %s", msg.PipelineID)
-				// HandleMessage can block with timeout if pipeline's channel buffers are full.
-				// This provides back-pressure to prevent unbounded memory growth.
-				if err := pl.HandleMessage(msg); err != nil {
-					// If HandleMessage fails (buffer timeout or context cancelled),
-					// mark the pipeline as failed to signal the error to the consumer.
-					p.logError("[dispatch] HandleMessage failed: %v", err)
-					pl.Fail(err)
-				}
-			} else {
-				p.logf("[dispatch] pipeline %s not found!", msg.PipelineID)
-			}
+			p.dispatchPipelineMessage(msg)
 			continue
 		}
 
-		// Runspace-level messages
-		switch msg.Type {
-		case messages.MessageTypeSessionCapability:
-			// Handle capability response during reconnection
-			caps, err := parseCapabilityData(msg.Data)
-			if err != nil {
-				p.logWarn("[dispatch] Failed to parse capability data: %v", err)
-				continue
-			}
-			p.logf("[dispatch] Received SESSION_CAPABILITY: ProtocolVersion=%s, PSVersion=%s",
-				caps.ProtocolVersion, caps.PSVersion)
-
-			p.mu.Lock()
-			p.serverProtocolVersion = caps.ProtocolVersion
-			p.serverPSVersion = caps.PSVersion
-			p.mu.Unlock()
-
-		case messages.MessageTypeRunspaceHostCall:
-			// Dispatch host call in background to not block loop
-			// Use limiter to prevent unbounded goroutine growth
-			select {
-			case p.hostCallLimiter <- struct{}{}:
-				go func() {
-					defer func() { <-p.hostCallLimiter }()
-					if err := p.handleHostCall(ctx, msg); err != nil {
-						// Handling host call failed (likely transport error), pool is likely broken
-						p.handleTransportError(fmt.Errorf("host call failed: %w", err))
-					}
-				}()
-			case <-ctx.Done():
-				return
-			}
-
-		case messages.MessageTypeRunspacePoolState:
-			// Handle state changes if any (e.g. Broken/Closed from server)
-			stateInfo, err := parseRunspacePoolState(msg.Data)
-			if err != nil {
-				// Failed to parse state... ignore or log?
-				continue
-			}
-
-			switch stateInfo.State {
-			case messages.RunspacePoolStateClosed:
-				// Clean shutdown confirmed by server
-				p.cleanup(StateClosed, nil)
-				return // Exit loop
-
-			case messages.RunspacePoolStateBroken:
-				// Server reported broken state
-				p.cleanup(StateBroken, fmt.Errorf("server reported broken state"))
-				return // Exit loop
-
-			case messages.RunspacePoolStateOpened:
-				p.mu.Lock()
-				p.setState(StateOpened)
-				// Security logging: Session Established
-				p.emitSecurityEventLocked("session_lifecycle", map[string]any{
-					"subtype":       "open",
-					"outcome":       "success",
-					"pool_id":       p.id.String(),
-					"protocol_ver":  p.serverProtocolVersion,
-					"ps_version":    p.serverPSVersion,
-					"max_runspaces": p.negotiatedMaxRunspaces,
-				})
-				p.logger.Printf("RunspacePool %s opened successfully", p.id)
-				p.mu.Unlock()
-			}
-
-		case messages.MessageTypeRunspaceAvailability:
-			// Parse availability data
-			count, err := parseRunspaceAvailability(msg.Data)
-			if err != nil {
-				p.logWarn("Failed to parse availability: %v", err)
-				continue
-			}
-
-			p.availabilityMu.Lock()
-			// Mark that this server DOES send RUNSPACE_AVAILABILITY messages
-			if !p.receivedAvailabilityMsg {
-				p.logf("Server supports RUNSPACE_AVAILABILITY messages")
-				p.receivedAvailabilityMsg = true
-			}
-			p.availableRunspaces = count
-			p.availabilityMu.Unlock()
-
-			p.logf("Runspace availability update: %d", count)
-
-			// Notify listener if any
-			// We do a non-blocking send to avoid holding up the dispatch loop
-			p.availabilityMu.RLock()
-			if p.availabilityCh != nil {
-				select {
-				case p.availabilityCh <- count:
-				default:
-				}
-			}
-			p.availabilityMu.RUnlock()
+		stop, err := p.dispatchPoolMessage(ctx, msg)
+		if err != nil {
+			p.handleTransportError(err)
+			return
+		}
+		if stop {
+			return
 		}
 	}
 }
 
-// handleTransportError handles a transport error by transitioning to broken state
-// and cleaning up all resources. It uses sync.Once to ensure cleanup only happens once.
-// handleTransportError handles a transport error by transitioning to broken state
-// and cleaning up all resources.
+func (p *Pool) dispatchPipelineMessage(msg *messages.Message) {
+	pl, ok := p.Pipeline(msg.PipelineID)
+	if !ok {
+		p.logf("[dispatch] pipeline %s not found", msg.PipelineID)
+		return
+	}
+	if err := pl.HandleMessage(msg); err != nil {
+		p.logError("[dispatch] HandleMessage failed (%T)", err)
+		pl.Fail(err)
+	}
+}
+
+// dispatchPoolMessage returns true when the receive loop should stop.
+func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (bool, error) {
+	switch msg.Type {
+	case messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
+		return false, p.handleSessionKey(ctx, msg)
+	case messages.MessageTypeSessionCapability:
+		caps, err := parseCapabilityData(msg.Data)
+		if err != nil {
+			p.logWarn("[dispatch] Failed to parse capability data (%T)", err)
+			break
+		}
+		p.mu.Lock()
+		p.serverProtocolVersion = caps.ProtocolVersion
+		p.serverPSVersion = caps.PSVersion
+		p.mu.Unlock()
+
+	case messages.MessageTypeRunspaceHostCall:
+		return false, p.enqueueHostCall(hostCallJob{
+			ctx: ctx, msg: msg, allowExchange: true,
+			complete: func(err error) {
+				if err != nil && ctx.Err() == nil {
+					p.finishCleanup(StateBroken, fmt.Errorf("host call failed: %w", err), true)
+				}
+			},
+		})
+
+	case messages.MessageTypeRunspacePoolState:
+		stateInfo, err := parseRunspacePoolState(msg.Data)
+		if err != nil {
+			p.logWarn("[dispatch] Failed to parse runspace state (%T)", err)
+			break
+		}
+		switch stateInfo.State {
+		case messages.RunspacePoolStateClosed:
+			// During a client-initiated close, PowerShell can send this
+			// notice before the transport acknowledgment.
+			p.finishCleanup(StateClosed, nil, true)
+			return true, nil
+
+		case messages.RunspacePoolStateBroken:
+			return true, fmt.Errorf("server reported broken state")
+		}
+
+	case messages.MessageTypeRunspaceAvailability:
+		count, err := parseRunspaceAvailability(msg.Data)
+		if err != nil {
+			p.logWarn("Failed to parse availability (%T)", err)
+			break
+		}
+		p.updateAvailability(count)
+	}
+	return false, nil
+}
+
+// handleTransportError transitions the pool to broken and fails active commands.
 func (p *Pool) handleTransportError(err error) {
 	p.cleanup(StateBroken, err)
 }
 
-// cleanup handles resource cleanup and state transition.
-// It uses cleanupOnce to ensure it only runs once (whether for error or clean close).
+// cleanup detaches active pipelines and publishes the terminal state before
+// canceling work or invoking user callbacks.
 func (p *Pool) cleanup(endState State, err error) {
-	p.cleanupOnce.Do(func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
+	p.finishCleanup(endState, err, false)
+}
 
-		// Store the error if any
-		if err != nil {
-			p.cleanupError = err
-		}
-
-		// Transition to end state
-		p.setState(endState)
-
-		// Security logging: Session Ended
-		if endState == StateBroken {
-			errStr := "unknown error"
-			if err != nil {
-				errStr = err.Error()
-			}
-			p.emitSecurityEventLocked("session_lifecycle", map[string]any{
-				"subtype": "failed",
-				"outcome": "failure",
-				"error":   errStr,
-			})
-		} else if endState == StateClosed {
-			p.emitSecurityEventLocked("session_lifecycle", map[string]any{
-				"subtype": "closed",
-				"outcome": "success",
-			})
-		}
-
-		// Close all pipeline channels by transitioning them to failed state
-		// (For clean close, they should already be done, but safety check)
-		p.pipelines.Range(func(_, value interface{}) bool {
-			pl := value.(*pipeline.Pipeline)
-			if err != nil {
-				pl.Fail(fmt.Errorf("runspace pool broken: %w", err))
-			} else {
-				pl.Cancel()
-			}
-			return true
-		})
-
-		// Notify any waiting goroutines
-		close(p.doneCh)
+// A dispatcher read ending during an explicit close leaves the terminal
+// transition to CloseRunspace, which observes the matching acknowledgment or
+// the transport's read error. Make that choice under the pool state lock.
+func (p *Pool) finishCleanup(endState State, err error, preserveClosing bool) bool {
+	p.mu.Lock()
+	if p.terminated || (preserveClosing && p.state == StateClosing) {
+		p.mu.Unlock()
+		return false
+	}
+	p.terminated = true
+	p.cleanupError = err
+	p.setState(endState)
+	cb := p.securityCallback
+	var active []*pipeline.Pipeline
+	p.pipelines.Range(func(id, value any) bool {
+		p.pipelines.Delete(id)
+		active = append(active, value.(*pipeline.Pipeline))
+		return true
 	})
+	p.mu.Unlock()
+
+	p.sessionCrypto.close()
+	for _, pl := range active {
+		if err != nil {
+			pl.Fail(fmt.Errorf("runspace pool terminated: %w", err))
+		} else {
+			pl.Cancel()
+		}
+	}
+	p.cancel()
+	close(p.doneCh)
+	if endState == StateBroken || err != nil {
+		notifySessionLifecycle(cb, "failed", "failure", nil)
+	} else {
+		notifySessionLifecycle(cb, "closed", "success", nil)
+	}
+	return true
 }
 
 // sendMessage sends a PSRP message through the transport.
 func (p *Pool) sendMessage(ctx context.Context, msg *messages.Message) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.sendMessages(ctx, []*messages.Message{msg})
+}
 
-	frags, err := p.prepareMessage(msg)
-	if err != nil {
-		return err
+// sendMessages serializes writes and batches messages for one pipeline where supported.
+func (p *Pool) sendMessages(ctx context.Context, msgs []*messages.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	select {
+	case p.sendSlot <- struct{}{}:
+		defer func() { <-p.sendSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	p.mu.RLock()
+	transport := p.transport
+	p.mu.RUnlock()
+
+	pipelineID := msgs[0].PipelineID
+	batch := len(msgs) > 1 && pipelineID != uuid.Nil
+	for _, msg := range msgs[1:] {
+		batch = batch && msg.PipelineID == pipelineID
+	}
+	batchSender := pipelineBatchSender(transport)
+	if batch && batchSender != nil {
+		return p.sendBatch(ctx, batchSender, pipelineID, msgs)
 	}
 
-	// Send each fragment
-	for _, frag := range frags {
-		fragData, err := frag.Encode()
+	for _, msg := range msgs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		encoded, err := p.encodeFragments(msg)
 		if err != nil {
-			return fmt.Errorf("encode fragment: %w", err)
+			return err
 		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		// If the transport supports MultiplexedTransport (e.g. OutOfProcess),
-		// use SendPipelineData for pipeline messages to route them to correct channel.
-		if msg.PipelineID != uuid.Nil {
-			if mux, ok := p.transport.(MultiplexedTransport); ok {
-				if err := mux.SendPipelineData(msg.PipelineID, fragData); err != nil {
-					return fmt.Errorf("write fragment (mux): %w", err)
-				}
-				continue
+		for _, data := range encoded {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeFragment(ctx, transport, msg.PipelineID, data); err != nil {
+				return fmt.Errorf("write fragment: %w", err)
 			}
 		}
+	}
+	return nil
+}
 
-		// Fallback to standard Write (Session Data)
-		if _, err := p.transport.Write(fragData); err != nil {
-			return fmt.Errorf("write fragment: %w", err)
+func (p *Pool) sendBatch(
+	ctx context.Context, send func(context.Context, uuid.UUID, [][]byte) error,
+	pipelineID uuid.UUID, msgs []*messages.Message,
+) error {
+	var encoded [][]byte
+	for _, msg := range msgs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := p.encodeFragments(msg)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, data...)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := send(ctx, pipelineID, encoded); err != nil {
+		return fmt.Errorf("write fragments (mux batch): %w", err)
+	}
+	return nil
+}
+
+func pipelineBatchSender(transport io.ReadWriter) func(context.Context, uuid.UUID, [][]byte) error {
+	if mux, ok := transport.(interface {
+		SendPipelineDataBatchContext(context.Context, uuid.UUID, [][]byte) error
+	}); ok {
+		return mux.SendPipelineDataBatchContext
+	}
+	if mux, ok := transport.(interface {
+		SendPipelineDataBatch(uuid.UUID, [][]byte) error
+	}); ok {
+		return func(_ context.Context, id uuid.UUID, data [][]byte) error {
+			return mux.SendPipelineDataBatch(id, data)
 		}
 	}
-
 	return nil
+}
+
+func writeFragment(ctx context.Context, transport io.ReadWriter, id uuid.UUID, data []byte) error {
+	if id != uuid.Nil {
+		if mux, ok := transport.(interface {
+			SendPipelineDataContext(context.Context, uuid.UUID, []byte) error
+		}); ok {
+			return mux.SendPipelineDataContext(ctx, id, data)
+		}
+		if mux, ok := transport.(interface{ SendPipelineData(uuid.UUID, []byte) error }); ok {
+			return mux.SendPipelineData(id, data)
+		}
+	}
+	var n int
+	var err error
+	if writer, ok := transport.(interface {
+		WriteContext(context.Context, []byte) (int, error)
+	}); ok {
+		n, err = writer.WriteContext(ctx, data)
+	} else {
+		if conn, ok := transport.(interface{ SetWriteDeadline(time.Time) error }); ok && ctx.Done() != nil {
+			defer interruptOnCancel(ctx, conn.SetWriteDeadline)()
+		}
+		n, err = transport.Write(data)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// GetCreatePipelineFragments encodes a CREATE_PIPELINE using this pool's object
+// sequence. Each slice is one complete fragment for the command transport.
+func (p *Pool) GetCreatePipelineFragments(pl *pipeline.Pipeline) ([][]byte, error) {
+	msg, err := pl.CreateMessage()
+	if err != nil {
+		return nil, err
+	}
+	if msg.RunspaceID != p.id {
+		return nil, fmt.Errorf("%w: pipeline belongs to a different pool", ErrInvalidState)
+	}
+	return p.encodeFragments(msg)
+}
+
+func (p *Pool) encodeFragments(msg *messages.Message) ([][]byte, error) {
+	frags, err := p.prepareMessage(msg)
+	if err != nil {
+		return nil, err
+	}
+	result := make([][]byte, 0, len(frags))
+	for _, frag := range frags {
+		data, err := frag.Encode()
+		if err != nil {
+			return nil, fmt.Errorf("encode fragment: %w", err)
+		}
+		result = append(result, data)
+	}
+	return result, nil
 }
 
 // prepareMessage encodes and fragments a message.
@@ -1589,8 +1587,10 @@ func (p *Pool) prepareMessage(msg *messages.Message) ([]*fragments.Fragment, err
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
 
-	// Fragment message
+	// Only the object allocator is shared by handshake, command and send paths.
+	p.fragmentMu.Lock()
 	frags, err := p.fragmenter.Fragment(encoded)
+	p.fragmentMu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("fragment message: %w", err)
 	}
@@ -1615,7 +1615,10 @@ func (p *Pool) GetHandshakeFragments() ([]byte, error) {
 	}
 
 	// 2. Init RunspacePool
-	initMsg := p.createInitRunspacePoolMessage(minRunspaces, maxRunspaces)
+	initMsg, err := p.createInitRunspacePoolMessage(minRunspaces, maxRunspaces)
+	if err != nil {
+		return nil, err
+	}
 	initFrags, err := p.prepareMessage(initMsg)
 	if err != nil {
 		return nil, fmt.Errorf("prepare init fragments: %w", err)
@@ -1653,11 +1656,8 @@ func (p *Pool) GetConnectHandshakeFragments() ([]byte, error) {
 		return nil, fmt.Errorf("prepare capability fragments: %w", err)
 	}
 
-	// 2. Connect RunspacePool - EMPTY per pypsrp implementation
-	// Unlike INIT_RUNSPACEPOOL, CONNECT_RUNSPACEPOOL uses an empty string payload <S></S>.
-	// Reference: pypsrp/messages.py message_type == CONNECT_RUNSPACEPOOL check.
-	connectParams := []byte(`<S></S>`)
-	connectMsg := messages.NewConnectRunspacePool(p.id, connectParams)
+	// 2. Connect RunspacePool
+	connectMsg := p.createConnectRunspacePoolMessage()
 	connectFrags, err := p.prepareMessage(connectMsg)
 	if err != nil {
 		return nil, fmt.Errorf("prepare connect fragments: %w", err)
@@ -1685,91 +1685,80 @@ func (p *Pool) GetConnectHandshakeFragments() ([]byte, error) {
 
 // receiveMessage receives and reassembles a PSRP message from the transport.
 func (p *Pool) receiveMessage(ctx context.Context) (*messages.Message, error) {
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
+	p.mu.RLock()
+	transport := p.transport
+	p.mu.RUnlock()
+	if _, ok := transport.(contextualReader); !ok {
+		if conn, ok := transport.(interface{ SetReadDeadline(time.Time) error }); ok && ctx.Done() != nil {
+			defer interruptOnCancel(ctx, conn.SetReadDeadline)()
+		}
+	}
+	return readMessage(contextReader{ctx: ctx, reader: transport}, p.assembler)
+}
+
+func interruptOnCancel(ctx context.Context, setDeadline func(time.Time) error) func() {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		// Transports with an unsupported deadline still require their owner to
+		// unblock the operation. A borrowed stream remains open.
+		_ = setDeadline(time.Now())
+		close(interrupted)
+	})
+	return func() {
+		if !stop() {
+			<-interrupted
+			_ = setDeadline(time.Time{})
+		}
+	}
+}
+
+type contextualReader interface {
+	ReadContext(context.Context, []byte) (int, error)
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if reader, ok := r.reader.(contextualReader); ok {
+		return reader.ReadContext(r.ctx, data)
+	}
+	n, err := r.reader.Read(data)
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return n, ctxErr
+	}
+	return n, err
+}
+
+func readMessage(reader io.Reader, assembler *fragments.Assembler) (*messages.Message, error) {
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-
-		// Read fragment header to determine size
-		header := make([]byte, fragments.HeaderSize)
-		if _, err := io.ReadFull(p.transport, header); err != nil {
-			return nil, fmt.Errorf("read fragment header: %w", err)
-		}
-
-		// Read blob data
-		// The blob length is at offset 17 in the header (big-endian)
-		blobLen := binary.BigEndian.Uint32(header[17:21])
-
-		// Guard against oversized blob lengths to prevent unbounded allocation (CWE-400).
-		// MS-PSRP fragments are typically well under 1 MB; 10 MB is a generous upper bound.
-		const maxFragmentBlobLen = 10 * 1024 * 1024 // 10 MB
-		if blobLen > maxFragmentBlobLen {
-			return nil, fmt.Errorf("fragment blob length %d exceeds maximum allowed size (%d)", blobLen, maxFragmentBlobLen)
-		}
-
-		fragData := make([]byte, fragments.HeaderSize+int(blobLen))
-		copy(fragData[:fragments.HeaderSize], header)
-
-		if blobLen > 0 {
-			if _, err := io.ReadFull(p.transport, fragData[fragments.HeaderSize:]); err != nil {
-				return nil, fmt.Errorf("read fragment data: %w", err)
-			}
-		}
-
-		// Decode fragment
-		frag, err := fragments.Decode(fragData)
+		frag, err := fragments.Read(reader)
 		if err != nil {
-			return nil, fmt.Errorf("decode fragment: %w", err)
+			if errors.Is(err, io.EOF) && assembler.Pending() > 0 {
+				return nil, errors.Join(io.ErrUnexpectedEOF, fragments.ErrIncompleteMessage)
+			}
+			return nil, err
 		}
-
-		// Assemble message
-		complete, msgData, err := p.assembler.Add(frag)
+		complete, msgData, err := assembler.Add(frag)
+		frag.Release()
 		if err != nil {
 			return nil, fmt.Errorf("assemble fragment: %w", err)
 		}
-
 		if complete {
-			// Decode message
 			msg, err := messages.Decode(msgData)
 			if err != nil {
 				return nil, fmt.Errorf("decode message: %w", err)
 			}
-
 			return msg, nil
 		}
-
-		// Need more fragments, continue loop
 	}
-}
-
-// handleHostCall processes a RUNSPACEPOOL_HOST_CALL message and sends a response.
-// This method is called when the server needs to interact with the client's host
-// (e.g., prompts, credential requests, progress reporting).
-func (p *Pool) handleHostCall(ctx context.Context, msg *messages.Message) error {
-	// Decode the RemoteHostCall from the message data
-	call, err := host.DecodeRemoteHostCall(msg.Data)
-	if err != nil {
-		return fmt.Errorf("decode host call: %w", err)
-	}
-
-	// Execute the host callback
-	response := p.hostCallbackHandler.HandleCall(call)
-
-	// Encode the response
-	responseData, err := host.EncodeRemoteHostResponse(response)
-	if err != nil {
-		return fmt.Errorf("encode host response: %w", err)
-	}
-
-	// Send RUNSPACEPOOL_HOST_RESPONSE message
-	responseMsg := messages.NewRunspaceHostResponse(p.id, responseData)
-	if err := p.sendMessage(ctx, responseMsg); err != nil {
-		return fmt.Errorf("send host response: %w", err)
-	}
-
-	return nil
 }
 
 // ReceiveMessageWithHostCallbacks receives a message and automatically handles host callbacks.
@@ -1784,18 +1773,33 @@ func (p *Pool) receiveMessageWithHostCallbacks(ctx context.Context) (*messages.M
 			return nil, err
 		}
 
-		// Check if this is a host callback request
-		if msg.Type == messages.MessageTypeRunspaceHostCall {
-			// Handle the callback and continue receiving
-			if err := p.handleHostCall(ctx, msg); err != nil {
-				return nil, fmt.Errorf("handle host call: %w", err)
+		if err := p.validateIncomingIdentity(msg); err != nil {
+			return nil, err
+		}
+		switch msg.Type {
+		case messages.MessageTypeRunspaceHostCall:
+			result := make(chan error, 1)
+			if err := p.enqueueHostCall(hostCallJob{
+				ctx: ctx, msg: msg, complete: func(err error) { result <- err },
+			}); err != nil {
+				return nil, err
 			}
-			// Continue loop to receive next message
-			continue
+			select {
+			case err := <-result:
+				if err != nil {
+					return nil, fmt.Errorf("handle host call: %w", err)
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
+			if err := p.handleSessionKey(ctx, msg); err != nil {
+				return nil, err
+			}
+		default:
+			return msg, nil
 		}
 
-		// Not a host call, return the message
-		return msg, nil
 	}
 }
 
@@ -1806,9 +1810,16 @@ type capabilityData struct {
 	SerializationVersion string
 }
 
+func psProperty[T any](obj *serialization.PSObject, name string) (T, bool) {
+	value, _ := obj.Get(name)
+	result, ok := value.(T)
+	return result, ok
+}
+
 // parseCapabilityData parses the CLIXML capability data from a SESSION_CAPABILITY message.
 func parseCapabilityData(data []byte) (*capabilityData, error) {
 	deser := serialization.NewDeserializer()
+	defer deser.Close()
 	objs, err := deser.Deserialize(data)
 	if err != nil {
 		return nil, fmt.Errorf("deserialize capability data: %w", err)
@@ -1827,17 +1838,17 @@ func parseCapabilityData(data []byte) (*capabilityData, error) {
 	caps := &capabilityData{}
 
 	// Extract protocol version
-	if pv, ok := psObj.Properties["protocolversion"].(string); ok {
+	if pv, ok := psProperty[string](psObj, "protocolversion"); ok {
 		caps.ProtocolVersion = pv
 	}
 
 	// Extract PS version
-	if psv, ok := psObj.Properties["PSVersion"].(string); ok {
+	if psv, ok := psProperty[string](psObj, "PSVersion"); ok {
 		caps.PSVersion = psv
 	}
 
 	// Extract serialization version
-	if sv, ok := psObj.Properties["SerializationVersion"].(string); ok {
+	if sv, ok := psProperty[string](psObj, "SerializationVersion"); ok {
 		caps.SerializationVersion = sv
 	}
 
@@ -1854,6 +1865,7 @@ type runspacePoolStateInfo struct {
 // parseRunspacePoolState parses the CLIXML state data from a RUNSPACEPOOL_STATE message.
 func parseRunspacePoolState(data []byte) (*runspacePoolStateInfo, error) {
 	deser := serialization.NewDeserializer()
+	defer deser.Close()
 	objs, err := deser.Deserialize(data)
 	if err != nil {
 		return nil, fmt.Errorf("deserialize state data: %w", err)
@@ -1870,27 +1882,19 @@ func parseRunspacePoolState(data []byte) (*runspacePoolStateInfo, error) {
 	case int32:
 		info.State = messages.RunspacePoolState(v)
 	case *serialization.PSObject:
-		// Look for RunspaceState or RunspacePoolState property
-		if state, ok := v.Properties["RunspaceState"].(int32); ok {
-			info.State = messages.RunspacePoolState(state)
-		} else if state, ok := v.Properties["RunspacePoolState"].(int32); ok {
-			info.State = messages.RunspacePoolState(state)
-		} else {
-			// Try to find any int32 property that might be the state
-			for key, val := range v.Properties {
-				if state, ok := val.(int32); ok {
-					// Likely the state value
-					info.State = messages.RunspacePoolState(state)
-					_ = key // suppress unused warning
-					break
-				}
-			}
+		state, ok := psProperty[int32](v, "RunspaceState")
+		if !ok {
+			state, ok = psProperty[int32](v, "RunspacePoolState")
 		}
+		if !ok {
+			return nil, errors.New("missing runspace pool state")
+		}
+		info.State = messages.RunspacePoolState(state)
 		// Also check for min/max runspaces in the same object
-		if minRS, ok := v.Properties["MinRunspaces"].(int32); ok {
+		if minRS, ok := psProperty[int32](v, "MinRunspaces"); ok {
 			info.MinRunspaces = int(minRS)
 		}
-		if maxRS, ok := v.Properties["MaxRunspaces"].(int32); ok {
+		if maxRS, ok := psProperty[int32](v, "MaxRunspaces"); ok {
 			info.MaxRunspaces = int(maxRS)
 		}
 	default:
@@ -1900,10 +1904,10 @@ func parseRunspacePoolState(data []byte) (*runspacePoolStateInfo, error) {
 	// Additional objects may contain min/max runspaces
 	if len(objs) > 1 {
 		if psObj, ok := objs[1].(*serialization.PSObject); ok {
-			if minRS, ok := psObj.Properties["MinRunspaces"].(int32); ok {
+			if minRS, ok := psProperty[int32](psObj, "MinRunspaces"); ok {
 				info.MinRunspaces = int(minRS)
 			}
-			if maxRS, ok := psObj.Properties["MaxRunspaces"].(int32); ok {
+			if maxRS, ok := psProperty[int32](psObj, "MaxRunspaces"); ok {
 				info.MaxRunspaces = int(maxRS)
 			}
 		}
@@ -1920,6 +1924,7 @@ func parseRunspaceAvailability(data []byte) (int, error) {
 	// In that case, we treat it as "availability unknown" and return 0.
 
 	deser := serialization.NewDeserializer()
+	defer deser.Close()
 	objs, err := deser.Deserialize(data)
 	if err != nil {
 		return 0, fmt.Errorf("deserialize availability: %w", err)
@@ -1930,56 +1935,40 @@ func parseRunspaceAvailability(data []byte) (int, error) {
 		return 0, nil
 	}
 
-	// It should be an int64 (I64) or int or PSObject with value
-	switch v := objs[0].(type) {
-	case int64:
-		return int(v), nil
-	case int32:
-		return int(v), nil
-	case int:
-		return v, nil
-	case *serialization.PSObject:
-		// Try Value first (standard case)
-		if val, ok := v.Value.(int64); ok {
-			return int(val), nil
+	value := objs[0]
+	if obj, ok := value.(*serialization.PSObject); ok {
+		value = obj.Value
+		if count, ok := availabilityCount(value); ok {
+			return count, nil
 		}
-		if val, ok := v.Value.(int32); ok {
-			return int(val), nil
-		}
-		if val, ok := v.Value.(int); ok {
-			return val, nil
-		}
-
-		// Try Properties (some servers put it here)
-		if v.Properties != nil {
-			// Check common property names
-			for _, propName := range []string{"SetMinMaxRunspacesResponse", "ci", "Count", "Availability"} {
-				if propVal, exists := v.Properties[propName]; exists {
-					switch pv := propVal.(type) {
-					case int64:
-						return int(pv), nil
-					case int32:
-						return int(pv), nil
-					case int:
-						return pv, nil
-					}
-				}
+		for _, name := range []string{"SetMinMaxRunspacesResponse", "Count", "Availability"} {
+			prop, _ := obj.Get(name)
+			if count, ok := availabilityCount(prop); ok {
+				return count, nil
 			}
 		}
-
-		// Value is nil and no recognizable properties - this is normal for HvSocket keepalive ack
-		// Return 0 (unknown) without error - it's simply an acknowledgment
-		if v.Value == nil {
-			return 0, nil
-		}
-
-		return 0, fmt.Errorf("PSObject value is unexpected type: %T", v.Value)
-	case nil:
-		// Nil object - treat as unknown
-		return 0, nil
-	default:
-		return 0, fmt.Errorf("unexpected type for availability: %T", objs[0])
 	}
+	if count, ok := availabilityCount(value); ok {
+		return count, nil
+	}
+	if value == nil {
+		return 0, nil
+	}
+	return 0, fmt.Errorf("unexpected type for availability: %T", value)
+}
+
+func availabilityCount(value any) (int, bool) {
+	switch count := value.(type) {
+	case int64:
+		if count >= 0 && count <= int64(math.MaxInt) {
+			return int(count), true
+		}
+	case int32:
+		return int(count), count >= 0
+	case int:
+		return count, count >= 0
+	}
+	return 0, false
 }
 
 // logf logs a debug message if a logger is configured.
@@ -1995,17 +1984,6 @@ func (p *Pool) logf(format string, v ...interface{}) {
 		slogger.Debug(fmt.Sprintf(format, v...))
 	} else if logger != nil {
 		logger.Printf(format, v...)
-	}
-}
-
-// logInfo logs an informational message (normal operations).
-func (p *Pool) logInfo(format string, v ...interface{}) {
-	p.mu.RLock()
-	slogger := p.slogLogger
-	p.mu.RUnlock()
-
-	if slogger != nil {
-		slogger.Info(fmt.Sprintf(format, v...))
 	}
 }
 
@@ -2035,18 +2013,4 @@ func (p *Pool) logError(format string, v ...interface{}) {
 func isTimeoutError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-// isClosedNetworkError checks if the error indicates a closed connection.
-func isClosedNetworkError(err error) bool {
-	// Check for common closed connection error patterns via net.OpError
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		// Check the inner error for "use of closed" message
-		if opErr.Err != nil && strings.Contains(opErr.Err.Error(), "use of closed") {
-			return true
-		}
-	}
-	// Fallback: also check for the string pattern in case error is wrapped differently
-	return strings.Contains(err.Error(), "closed network connection")
 }

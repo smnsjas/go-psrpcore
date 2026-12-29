@@ -57,13 +57,10 @@ func TestNullHostUI_Methods(t *testing.T) {
 	})
 
 	t.Run("WriteMethods", func(_ *testing.T) {
-		// Verify these do not panic
-		ui.Write("test")
-		ui.WriteLine("test")
-		ui.WriteErrorLine("test")
-		ui.WriteDebugLine("test")
-		ui.WriteVerboseLine("test")
-		ui.WriteWarningLine("test")
+		const text = "sample output"
+		for _, write := range []func(string){ui.Write, ui.WriteLine, ui.WriteErrorLine, ui.WriteDebugLine, ui.WriteVerboseLine, ui.WriteWarningLine} {
+			write(text)
+		}
 		ui.WriteProgress(1, nil)
 	})
 
@@ -78,7 +75,7 @@ func TestNullHostUI_Methods(t *testing.T) {
 	})
 
 	t.Run("PromptForCredential", func(t *testing.T) {
-		res, err := ui.PromptForCredential("cap", "msg", "user", "target", CredentialTypeDefault, CredentialUIOptionNone)
+		res, err := ui.PromptForCredential("cap", "msg", "user", promptTarget, CredentialTypeDefault, CredentialUIOptionNone)
 		if err != nil {
 			t.Errorf("PromptForCredential unexpected error: %v", err)
 		}
@@ -117,12 +114,13 @@ func TestMockHostImplementation(t *testing.T) {
 }
 
 func TestFieldDescription(t *testing.T) {
+	const name = "field example"
 	t.Parallel()
 	fd := FieldDescription{
-		Name:        "test",
+		Name:        name,
 		IsMandatory: true,
 	}
-	if fd.Name != "test" {
+	if fd.Name != name {
 		t.Error("FieldDescription struct issue")
 	}
 }
@@ -130,10 +128,10 @@ func TestFieldDescription(t *testing.T) {
 func TestChoiceDescription(t *testing.T) {
 	t.Parallel()
 	cd := ChoiceDescription{
-		Label:       "Yes",
-		HelpMessage: "Accept",
+		Label:       choiceYes,
+		HelpMessage: choiceAccept,
 	}
-	if cd.Label != "Yes" {
+	if cd.Label != choiceYes {
 		t.Error("ChoiceDescription struct issue")
 	}
 }

@@ -54,18 +54,8 @@ func TestParseRunspaceAvailability(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Determine if input is raw XML fragment or full CLIXML
-			// Using helper assuming full CLIXML structure if Obj or I64/I32 tag
-			// The serializer wraps in Objs automatically if not present?
-			// No, parseRunspaceAvailability uses serialization.NewDeserializer().Deserialize(data)
-			// which expects valid CLIXML stream (usually starts with <Objs> or just <Obj>/<I64> if fragment).
-
-			// Let's create proper CLIXML payload using serializer for reliable test data
-			var payload []byte
-			if tt.name == "Invalid XML" || tt.name == "Empty" {
-				payload = tt.data
-			} else {
-				// Construct minimal valid CLIXML
+			payload := tt.data
+			if !tt.wantErr {
 				payload = []byte(`<?xml version="1.0" encoding="utf-8"?><Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">` + string(tt.data) + `</Objs>`)
 			}
 
@@ -95,11 +85,6 @@ func TestRunspaceAvailabilityMessage(t *testing.T) {
 	pool.state = StateOpened
 	pool.mu.Unlock()
 
-	// Start dispatch loop
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go pool.dispatchLoop(ctx)
-
 	// Queue RUNSPACE_AVAILABILITY message
 	availData := []byte(`<?xml version="1.0" encoding="utf-8"?>
 <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">
@@ -117,6 +102,11 @@ func TestRunspaceAvailabilityMessage(t *testing.T) {
 	if err := transport.queueMessage(msg); err != nil {
 		t.Fatalf("queue message failed: %v", err)
 	}
+
+	// Start dispatch loop
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pool.dispatchLoop(ctx)
 
 	// wait for update
 	// We can check AvailableRunspaces() periodically

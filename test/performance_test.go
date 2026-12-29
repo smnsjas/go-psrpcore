@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
@@ -11,6 +12,13 @@ import (
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/outofproc"
 	"github.com/smnsjas/go-psrpcore/serialization"
+)
+
+const (
+	stringTypeName       = "System.String"
+	customObjectTypeName = "System.Management.Automation.PSCustomObject"
+	valueProperty        = "Value"
+	benchmarkString      = "test"
 )
 
 // Baseline Benchmark Suite
@@ -22,52 +30,46 @@ import (
 // =============================================================================
 
 func BenchmarkSerializeSmallObject(b *testing.B) {
-	obj := &serialization.PSObject{
-		TypeNames: []string{"System.String"},
-		Properties: map[string]interface{}{
-			"Value": "test",
-		},
-	}
-
 	ser := serialization.NewSerializer()
 	defer ser.Close()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, err := ser.Serialize(obj)
-		if err != nil {
-			b.Fatal(err)
-		}
-		ser.Reset()
-	}
+	benchmarkSerializeSmallObject(b, ser.Serialize)
 }
 
 func BenchmarkSerializeUnsafeSmallObject(b *testing.B) {
-	obj := &serialization.PSObject{
-		TypeNames: []string{"System.String"},
-		Properties: map[string]interface{}{
-			"Value": "test",
-		},
-	}
-
 	ser := serialization.NewSerializer()
 	defer ser.Close()
+	benchmarkSerializeSmallObject(b, ser.SerializeUnsafe)
+}
 
-	b.ResetTimer()
+func benchmarkSerializeSmallObject(b *testing.B, serialize func(any) ([]byte, error)) {
+	obj := &serialization.PSObject{
+		TypeNames:  []string{stringTypeName},
+		Properties: map[string]any{valueProperty: benchmarkString},
+	}
+
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, err := ser.SerializeUnsafe(obj)
+	var data []byte
+	for b.Loop() {
+		var err error
+		data, err = serialize(obj)
 		if err != nil {
 			b.Fatal(err)
 		}
-		// SerializeUnsafe resets buffer internally at start
+	}
+	d := serialization.NewDeserializer()
+	defer d.Close()
+	values, err := d.Deserialize(data)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if len(values) != 1 || !reflect.DeepEqual(values[0], obj) {
+		b.Fatalf("unexpected serialized object: %#v", values)
 	}
 }
 
 func BenchmarkSerializeMediumObject(b *testing.B) {
 	obj := &serialization.PSObject{
-		TypeNames:  []string{"System.Management.Automation.PSCustomObject"},
+		TypeNames:  []string{customObjectTypeName},
 		Properties: make(map[string]interface{}),
 	}
 	for i := 0; i < 10; i++ {
@@ -90,7 +92,7 @@ func BenchmarkSerializeMediumObject(b *testing.B) {
 
 func BenchmarkSerializeLargeObject(b *testing.B) {
 	obj := &serialization.PSObject{
-		TypeNames:  []string{"System.Management.Automation.PSCustomObject"},
+		TypeNames:  []string{customObjectTypeName},
 		Properties: make(map[string]interface{}),
 	}
 	for i := 0; i < 50; i++ {
@@ -129,14 +131,28 @@ func BenchmarkSerializeWithReferences(b *testing.B) {
 	ser := serialization.NewSerializer()
 	defer ser.Close()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, err := ser.Serialize(outer)
+	var data []byte
+	for b.Loop() {
+		var err error
+		data, err = ser.Serialize(outer)
 		if err != nil {
 			b.Fatal(err)
 		}
-		ser.Reset()
+	}
+	d := serialization.NewDeserializer()
+	defer d.Close()
+	values, err := d.Deserialize(data)
+	if err != nil || len(values) != 1 {
+		b.Fatalf("decode shared object: %v (%d results)", err, len(values))
+	}
+	result, ok := values[0].(*serialization.PSObject)
+	if !ok {
+		b.Fatalf("expected object, got %T", values[0])
+	}
+	shared, found := result.Properties["Ref1"].(*serialization.PSObject)
+	if !found || result.Properties["Ref2"] != shared || result.Properties["Ref3"] != shared {
+		b.Fatal("serialized document did not share its inner object")
 	}
 }
 
@@ -194,9 +210,9 @@ func BenchmarkSerializeHashtable(b *testing.B) {
 
 func BenchmarkDeserializeSmallObject(b *testing.B) {
 	obj := &serialization.PSObject{
-		TypeNames: []string{"System.String"},
+		TypeNames: []string{stringTypeName},
 		Properties: map[string]interface{}{
-			"Value": "test",
+			valueProperty: benchmarkString,
 		},
 	}
 	ser := serialization.NewSerializer()
@@ -452,122 +468,80 @@ func BenchmarkTransportReceiveCommand(b *testing.B) {
 // =============================================================================
 
 func BenchmarkRoundTripSmall(b *testing.B) {
-	// Small object: serialize -> fragment -> message -> decode
 	obj := &serialization.PSObject{
-		TypeNames:  []string{"System.String"},
-		Properties: map[string]interface{}{"Value": "test"},
+		TypeNames:  []string{stringTypeName},
+		Properties: map[string]any{valueProperty: benchmarkString},
 	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		// Serialize
-		ser := serialization.NewSerializer()
-		data, err := ser.SerializeRaw(obj)
-		if err != nil {
-			b.Fatal(err)
-		}
-		ser.Close()
-
-		// Create message
-		msg := messages.NewCreatePipeline(uuid.New(), uuid.New(), data)
-		msgData, err := msg.Encode()
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		// Fragment
-		fragmenter := fragments.NewFragmenter(4096)
-		frags, err := fragmenter.Fragment(msgData)
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		// Encode fragments
-		for _, frag := range frags {
-			_, _ = frag.Encode()
-		}
-
-		// Decode fragments
-		assembler := fragments.NewAssembler()
-		for _, frag := range frags {
-			_, _, err := assembler.Add(frag)
-			if err != nil {
-				b.Fatal(err)
-			}
-		}
-
-		// Decode message
-		_, err = messages.Decode(msgData)
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		// Deserialize
-		deser := serialization.NewDeserializer()
-		_, err = deser.Deserialize(data)
-		if err != nil {
-			b.Fatal(err)
-		}
-		deser.Close()
-	}
+	benchmarkMessageRoundTrip(b, obj, 4096)
 }
 
 func BenchmarkRoundTripMedium(b *testing.B) {
 	// Medium object with multiple properties
 	obj := &serialization.PSObject{
-		TypeNames:  []string{"System.Management.Automation.PSCustomObject"},
+		TypeNames:  []string{customObjectTypeName},
 		Properties: make(map[string]interface{}),
 	}
 	for i := 0; i < 20; i++ {
 		obj.Properties[fmt.Sprintf("Prop%d", i)] = fmt.Sprintf("Value%d", i)
 	}
 
-	b.ResetTimer()
+	// A 512-byte fragment limit makes this a multi-fragment message.
+	benchmarkMessageRoundTrip(b, obj, 512)
+}
+
+func benchmarkMessageRoundTrip(b *testing.B, obj *serialization.PSObject, fragmentSize int) {
+	runspaceID, pipelineID := uuid.New(), uuid.New()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	var out []any
+	for b.Loop() {
 		ser := serialization.NewSerializer()
-		data, err := ser.SerializeRaw(obj)
-		if err != nil {
-			b.Fatal(err)
-		}
+		payload, err := ser.SerializeRaw(obj)
 		ser.Close()
-
-		msg := messages.NewCreatePipeline(uuid.New(), uuid.New(), data)
-		msgData, err := msg.Encode()
 		if err != nil {
 			b.Fatal(err)
 		}
-
-		fragmenter := fragments.NewFragmenter(4096)
-		frags, err := fragmenter.Fragment(msgData)
+		msg := messages.NewCreatePipeline(runspaceID, pipelineID, payload)
+		frame, err := msg.Encode()
 		if err != nil {
 			b.Fatal(err)
 		}
-
-		for _, frag := range frags {
-			_, _ = frag.Encode()
+		chunks, err := fragments.NewFragmenter(fragmentSize).Fragment(frame)
+		if err != nil {
+			b.Fatal(err)
 		}
 
 		assembler := fragments.NewAssembler()
-		for _, frag := range frags {
-			_, _, err := assembler.Add(frag)
-			if err != nil {
-				b.Fatal(err)
+		var assembled []byte
+		for _, frag := range chunks {
+			encoded, encodeErr := frag.Encode()
+			if encodeErr != nil {
+				b.Fatal(encodeErr)
+			}
+			wireFragment, decodeErr := fragments.Decode(encoded)
+			if decodeErr != nil {
+				b.Fatal(decodeErr)
+			}
+			complete, data, addErr := assembler.Add(wireFragment)
+			if addErr != nil {
+				b.Fatal(addErr)
+			}
+			if complete {
+				assembled = data
 			}
 		}
-
-		_, err = messages.Decode(msgData)
+		received, err := messages.Decode(assembled)
 		if err != nil {
 			b.Fatal(err)
 		}
-
-		deser := serialization.NewDeserializer()
-		_, err = deser.Deserialize(data)
+		d := serialization.NewDeserializer()
+		out, err = d.Deserialize(received.Data)
+		d.Close()
 		if err != nil {
 			b.Fatal(err)
 		}
-		deser.Close()
+	}
+	if len(out) != 1 || !reflect.DeepEqual(out[0], obj) {
+		b.Fatalf("unexpected round-trip output: %#v", out)
 	}
 }
 

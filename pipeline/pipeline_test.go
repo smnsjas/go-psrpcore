@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,9 +16,11 @@ import (
 
 // mockTransport is a mock implementation of Transport for testing.
 type mockTransport struct {
-	mu   sync.Mutex
-	sent []*messages.Message
-	err  error
+	mu        sync.Mutex
+	sent      []*messages.Message
+	err       error
+	signaled  []uuid.UUID
+	signalErr error
 }
 
 func (m *mockTransport) SendMessage(_ context.Context, msg *messages.Message) error {
@@ -30,6 +33,16 @@ func (m *mockTransport) SendMessage(_ context.Context, msg *messages.Message) er
 	return nil
 }
 
+func (m *mockTransport) SendMessages(_ context.Context, msgs []*messages.Message) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	m.sent = append(m.sent, msgs...)
+	return nil
+}
+
 func (m *mockTransport) GetSent() []*messages.Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -39,6 +52,13 @@ func (m *mockTransport) GetSent() []*messages.Message {
 	sent := make([]*messages.Message, len(m.sent))
 	copy(sent, m.sent)
 	return sent
+}
+
+func (m *mockTransport) SignalPipeline(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signaled = append(m.signaled, id)
+	return m.signalErr
 }
 
 func (m *mockTransport) Host() host.Host {
@@ -185,30 +205,42 @@ func TestPipeline_Completion(t *testing.T) {
 }
 
 func TestPipeline_Stop(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Call Stop
-	err := p.Stop(ctx)
-	if err != nil {
-		t.Fatalf("Stop failed: %v", err)
-	}
-
-	if p.State() != StateStopping {
-		t.Errorf("expected state Stopping, got %v", p.State())
-	}
-
-	// Verify SIGNAL message sent
-	sent := transport.GetSent()
-	if len(sent) != 2 { // Create + Signal
-		t.Fatalf("expected 2 messages, got %d", len(sent))
-	}
-	msg := sent[1]
-	if msg.Type != messages.MessageTypeSignal {
-		t.Errorf("expected Signal message, got %v", msg.Type)
+	signalErr := errors.New("signal write failed")
+	for _, tc := range []struct {
+		name      string
+		signalErr error
+		state     State
+	}{
+		{"confirmed", nil, StateStopped},
+		{"failed", signalErr, StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &mockTransport{signalErr: tc.signalErr}
+			p := New(transport, uuid.New(), "test")
+			if err := p.Invoke(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Stop(t.Context()); !errors.Is(err, tc.signalErr) {
+				t.Fatalf("Stop = %v, want %v", err, tc.signalErr)
+			}
+			if got := p.State(); got != tc.state {
+				t.Errorf("state = %s, want %s", got, tc.state)
+			}
+			select {
+			case <-p.Done():
+				if err := p.Wait(); !errors.Is(err, tc.signalErr) {
+					t.Errorf("Wait = %v, want %v", err, tc.signalErr)
+				}
+			default:
+				t.Fatal("Stop left the pipeline unfinished")
+			}
+			if len(transport.signaled) != 1 || transport.signaled[0] != p.ID() {
+				t.Fatalf("transport signals = %v, want [%v]", transport.signaled, p.ID())
+			}
+			if sent := transport.GetSent(); len(sent) != 1 || sent[0].Type != messages.MessageTypeCreatePipeline {
+				t.Fatalf("unexpected PSRP messages after Stop: %v", sent)
+			}
+		})
 	}
 }
 
@@ -542,7 +574,7 @@ func TestPipeline_ChannelContextCancellation(t *testing.T) {
 		msg := &messages.Message{
 			Type:       messages.MessageTypePipelineOutput,
 			PipelineID: p.ID(),
-			Data:       []byte("will be cancelled"),
+			Data:       []byte("will be canceled"),
 		}
 		errChan <- p.HandleMessage(msg)
 	}()
@@ -856,8 +888,6 @@ func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 		t.Fatalf("HandleMessage failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond)
-
 	sent := transport.GetSent()
 	if len(sent) < 2 {
 		t.Errorf("expected host response message, got %d messages", len(sent))
@@ -866,5 +896,231 @@ func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 		if lastMsg.Type != messages.MessageTypePipelineHostResponse {
 			t.Errorf("expected PipelineHostResponse, got %v", lastMsg.Type)
 		}
+	}
+}
+
+// TestPipeline_SendInputBatch table-driven tests for batch input sending.
+func TestPipeline_SendInputBatch(t *testing.T) {
+	const greeting = "hello"
+	tests := []struct {
+		name         string
+		items        []interface{}
+		transportErr error
+		skipInvoke   bool // if true, don't invoke first (test wrong state)
+		expectError  bool
+		wantErrStr   string
+		wantMsgCount int
+	}{
+		{
+			name:         "empty_input_noop",
+			items:        nil,
+			wantMsgCount: 1, // only the CREATE_PIPELINE from Invoke
+		},
+		{
+			name:         "single_item",
+			items:        []interface{}{greeting},
+			wantMsgCount: 2, // CREATE_PIPELINE + 1 PIPELINE_INPUT
+		},
+		{
+			name: "multiple_items",
+			items: []interface{}{
+				"item-1",
+				"item-2",
+				"item-3",
+			},
+			wantMsgCount: 4, // CREATE_PIPELINE + 3 PIPELINE_INPUT
+		},
+		{
+			name:         "not_running_state",
+			items:        []interface{}{greeting},
+			skipInvoke:   true,
+			expectError:  true,
+			wantErrStr:   "not running",
+			wantMsgCount: 0,
+		},
+		{
+			name:         "transport_error",
+			items:        []interface{}{greeting},
+			transportErr: errors.New("network failure"),
+			expectError:  true,
+			wantErrStr:   "network failure",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &mockTransport{}
+
+			runspaceID := uuid.New()
+			p := New(tr, runspaceID, "test-command")
+
+			if !tc.skipInvoke {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if err := p.Invoke(ctx); err != nil {
+					t.Fatalf("Invoke failed: %v", err)
+				}
+
+				// Set transport error after invoke succeeds
+				if tc.transportErr != nil {
+					tr.mu.Lock()
+					tr.err = tc.transportErr
+					tr.mu.Unlock()
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := p.SendInputBatch(ctx, tc.items)
+
+			if tc.expectError {
+				if err == nil {
+					t.Fatal("SendInputBatch() should have failed")
+				}
+				if tc.wantErrStr != "" && !strings.Contains(err.Error(), tc.wantErrStr) {
+					t.Errorf("error = %v, want substring %q", err, tc.wantErrStr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("SendInputBatch() error = %v", err)
+			}
+
+			sent := tr.GetSent()
+			if len(sent) != tc.wantMsgCount {
+				t.Errorf("messages sent = %d, want %d", len(sent), tc.wantMsgCount)
+			}
+
+			// Verify all batch messages are PIPELINE_INPUT type
+			for i := 1; i < len(sent); i++ {
+				if sent[i].Type != messages.MessageTypePipelineInput {
+					t.Errorf("message[%d] type = %v, want PipelineInput",
+						i, sent[i].Type)
+				}
+			}
+		})
+	}
+}
+
+// TestPipeline_SendInputBatch_PreservesOrder verifies that items are
+// sent in the same order they are provided, matching MS-PSRP requirements.
+func TestPipeline_SendInputBatch_PreservesOrder(t *testing.T) {
+	tr := &mockTransport{}
+	runspaceID := uuid.New()
+	p := New(tr, runspaceID, "test-command")
+
+	ctx := context.Background()
+	if err := p.Invoke(ctx); err != nil {
+		t.Fatalf("Invoke failed: %v", err)
+	}
+
+	items := []interface{}{"first", "second", "third", "fourth", "fifth"}
+	if err := p.SendInputBatch(ctx, items); err != nil {
+		t.Fatalf("SendInputBatch() error = %v", err)
+	}
+
+	sent := tr.GetSent()
+	// First message is CREATE_PIPELINE, remaining are PIPELINE_INPUT
+	inputMsgs := sent[1:]
+	if len(inputMsgs) != 5 {
+		t.Fatalf("got %d input messages, want 5", len(inputMsgs))
+	}
+
+	// Verify each message carries the correct pipeline ID and type
+	for i, msg := range inputMsgs {
+		if msg.Type != messages.MessageTypePipelineInput {
+			t.Errorf("message[%d] type = %v, want PipelineInput", i, msg.Type)
+		}
+		if msg.PipelineID != p.ID() {
+			t.Errorf("message[%d] pipelineID = %v, want %v", i, msg.PipelineID, p.ID())
+		}
+	}
+}
+
+func TestCancelTerminatesWithFullOutputAndKeepsFinalResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := NewWithContext(ctx, &mockTransport{}, uuid.New(), "test")
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.SetChannelTimeout(time.Hour)
+	msg := &messages.Message{Type: messages.MessageTypePipelineOutput, PipelineID: p.ID()}
+	for range cap(p.outputCh) {
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := make(chan error, 1)
+	go func() { result <- p.HandleMessage(msg) }()
+	cancel()
+	select {
+	case <-p.Done():
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not complete with full output")
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("output delivery returned %v", err)
+	}
+	for range 2 {
+		if err := p.Wait(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Wait returned %v", err)
+		}
+	}
+	for range p.Output() {
+		// Buffered records remain available after cancellation.
+	}
+	if err := p.HandleMessage(msg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late delivery returned %v", err)
+	}
+}
+
+func TestMalformedPipelineStateFailsPipeline(t *testing.T) {
+	p := New(&mockTransport{}, uuid.New(), "test")
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	msg := &messages.Message{
+		Type:       messages.MessageTypePipelineState,
+		PipelineID: p.ID(),
+		Data:       []byte(`<Obj RefId="0"><MS><I32 N="Other">4</I32></MS></Obj>`),
+	}
+	if err := p.HandleMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); err == nil || p.State() != StateFailed {
+		t.Fatalf("malformed pipeline state gave state=%v, error=%v", p.State(), err)
+	}
+}
+
+func TestPipelineMessagesOwnSerializedBytes(t *testing.T) {
+	tr := &mockTransport{}
+	pl := New(tr, uuid.New(), "Write-Output 'stable-message'")
+	msg, err := pl.CreateMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := string(msg.Data)
+	if err := pl.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer pl.Cancel()
+	if err := pl.SendInput(t.Context(), "input-data"); err != nil {
+		t.Fatal(err)
+	}
+	input := tr.sent[len(tr.sent)-1]
+	inputData := string(input.Data)
+	// Reuse the serializer pool before inspecting either retained message.
+	for range 32 {
+		ser := serialization.NewSerializer()
+		_, err := ser.SerializeRaw("different-content")
+		ser.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(msg.Data) != want || string(input.Data) != inputData {
+		t.Fatal("message retained a pooled serializer buffer")
 	}
 }

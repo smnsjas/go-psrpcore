@@ -1,9 +1,43 @@
 package serialization
 
 import (
+	"bytes"
+	"fmt"
 	"reflect"
+	"strconv"
 	"testing"
 )
+
+func BenchmarkSerializeGenericMap(b *testing.B) {
+	for _, size := range []int{8, 128, 1024} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			m := make(map[any]any, size)
+			want := make(Dictionary, 0, size)
+			for i := range size {
+				key := fmt.Sprintf("key%04d", i)
+				m[key] = i
+				want = append(want, DictionaryEntry{key, i})
+			}
+			s := NewSerializer()
+			defer s.Close()
+			expected, err := s.SerializeRaw(want)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			var data []byte
+			for b.Loop() {
+				data, err = s.SerializeRaw(m)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			if !bytes.Equal(data, expected) {
+				b.Fatal("generic map encoding changed")
+			}
+		})
+	}
+}
 
 func benchmarkObject() *PSObject {
 	return &PSObject{

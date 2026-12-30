@@ -47,11 +47,28 @@ func (s *Serializer) serializeGenericMap(m map[any]any, name *string) error {
 	for key, value := range m {
 		entries = append(entries, DictionaryEntry{Key: key, Value: value})
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		left, right := entries[i].Key, entries[j].Key
-		return fmt.Sprintf("%T:%v", left, left) < fmt.Sprintf("%T:%v", right, right)
-	})
+	if len(entries) > 1 {
+		keys := make([]string, len(entries))
+		for i, entry := range entries {
+			keys[i] = fmt.Sprintf("%T:%v", entry.Key, entry.Key)
+		}
+		sort.Sort(dictionaryOrder{entries, keys})
+	}
 	return s.serializeDictionary(entries, name)
+}
+
+// Keep each formatted sort key with its entry. Equal sort keys need not
+// identify the same dictionary key, so they cannot be used for lookup.
+type dictionaryOrder struct {
+	entries Dictionary
+	keys    []string
+}
+
+func (d dictionaryOrder) Len() int           { return len(d.entries) }
+func (d dictionaryOrder) Less(i, j int) bool { return d.keys[i] < d.keys[j] }
+func (d dictionaryOrder) Swap(i, j int) {
+	d.entries[i], d.entries[j] = d.entries[j], d.entries[i]
+	d.keys[i], d.keys[j] = d.keys[j], d.keys[i]
 }
 
 func (s *Serializer) serializeDictionary(entries Dictionary, name *string) error {

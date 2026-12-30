@@ -284,7 +284,12 @@ const (
 )
 
 // NewRunspacePoolStateMessage creates a RUNSPACEPOOL_STATE message.
-func NewRunspacePoolStateMessage(runspaceID uuid.UUID, _ RunspacePoolState, data []byte) *Message {
+// Empty data encodes state. Nonempty data supplies the complete payload,
+// including any ExceptionAsErrorRecord, and takes precedence over state.
+func NewRunspacePoolStateMessage(runspaceID uuid.UUID, state RunspacePoolState, data []byte) *Message {
+	if len(data) == 0 {
+		data = integerPayload(`<Obj RefId="0"><MS><I32 N="RunspaceState">`, int64(state), `</I32></MS></Obj>`)
+	}
 	return &Message{
 		Destination: DestinationClient,
 		Type:        MessageTypeRunspacePoolState,
@@ -338,21 +343,22 @@ func NewCommandMetadataRequest(runspaceID, pipelineID uuid.UUID, data []byte) *M
 // This message queries the server for the number of available runspaces.
 // MS-PSRP 2.2.2.11 specifies one signed 64-bit call ID and no type names.
 func NewGetAvailableRunspaces(runspaceID uuid.UUID, callID int64) *Message {
-	const prefix = `<Obj RefId="0"><MS><I64 N="ci">`
-	const suffix = `</I64></MS></Obj>`
-	const maxInt64Len = 20 // Sign and 19 decimal digits.
-	data := make([]byte, 0, len(prefix)+maxInt64Len+len(suffix))
-	data = append(data, prefix...)
-	data = strconv.AppendInt(data, callID, 10)
-	data = append(data, suffix...)
-
 	return &Message{
 		Destination: DestinationServer,
 		Type:        MessageTypeGetAvailableRunspaces,
 		RunspaceID:  runspaceID,
 		PipelineID:  uuid.Nil,
-		Data:        data,
+		Data:        integerPayload(`<Obj RefId="0"><MS><I64 N="ci">`, callID, `</I64></MS></Obj>`),
 	}
+}
+
+// integerPayload inserts a signed decimal value between fixed CLIXML fragments.
+func integerPayload(prefix string, value int64, suffix string) []byte {
+	const maxInt64Len = 20 // Sign and 19 decimal digits.
+	data := make([]byte, 0, len(prefix)+maxInt64Len+len(suffix))
+	data = append(data, prefix...)
+	data = strconv.AppendInt(data, value, 10)
+	return append(data, suffix...)
 }
 
 // PipelineState represents the state of a pipeline.
@@ -384,7 +390,12 @@ const (
 )
 
 // NewPipelineState creates a PIPELINE_STATE message.
-func NewPipelineState(runspaceID, pipelineID uuid.UUID, _ PipelineState, data []byte) *Message {
+// Empty data encodes state. Nonempty data supplies the complete payload,
+// including any ExceptionAsErrorRecord, and takes precedence over state.
+func NewPipelineState(runspaceID, pipelineID uuid.UUID, state PipelineState, data []byte) *Message {
+	if len(data) == 0 {
+		data = integerPayload(`<Obj RefId="0"><MS><I32 N="PipelineState">`, int64(state), `</I32></MS></Obj>`)
+	}
 	return &Message{
 		Destination: DestinationClient,
 		Type:        MessageTypePipelineState,

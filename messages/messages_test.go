@@ -282,98 +282,141 @@ func TestMessageHelpers(t *testing.T) {
 	data := []byte("test data")
 
 	tests := []struct {
-		name       string
-		createFunc func() *Message
-		wantType   MessageType
-		wantDest   Destination
-		wantRPID   uuid.UUID
-		wantPID    uuid.UUID
+		name     string
+		msg      *Message
+		wantType MessageType
+		wantDest Destination
+		wantPID  uuid.UUID
 	}{
 		{
-			name:       "NewSessionCapability",
-			createFunc: func() *Message { return NewSessionCapability(rpID, data) },
-			wantType:   MessageTypeSessionCapability,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    uuid.Nil,
+			name:     "NewSessionCapability",
+			msg:      NewSessionCapability(rpID, data),
+			wantType: MessageTypeSessionCapability,
+			wantDest: DestinationServer,
+			wantPID:  uuid.Nil,
 		},
 		{
-			name:       "NewInitRunspacePool",
-			createFunc: func() *Message { return NewInitRunspacePool(rpID, data) },
-			wantType:   MessageTypeInitRunspacePool,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    uuid.Nil,
+			name:     "NewInitRunspacePool",
+			msg:      NewInitRunspacePool(rpID, data),
+			wantType: MessageTypeInitRunspacePool,
+			wantDest: DestinationServer,
+			wantPID:  uuid.Nil,
 		},
 		{
-			name:       "NewRunspacePoolStateMessage",
-			createFunc: func() *Message { return NewRunspacePoolStateMessage(rpID, RunspacePoolStateOpened, data) },
-			wantType:   MessageTypeRunspacePoolState,
-			wantDest:   DestinationClient,
-			wantRPID:   rpID,
-			wantPID:    uuid.Nil,
+			name:     "NewConnectRunspacePool",
+			msg:      NewConnectRunspacePool(rpID, data),
+			wantType: MessageTypeConnectRunspacePool,
+			wantDest: DestinationServer,
+			wantPID:  uuid.Nil,
 		},
 		{
-			name:       "NewCreatePipeline",
-			createFunc: func() *Message { return NewCreatePipeline(rpID, pID, data) },
-			wantType:   MessageTypeCreatePipeline,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewRunspacePoolStateMessage",
+			msg:      NewRunspacePoolStateMessage(rpID, RunspacePoolStateOpened, data),
+			wantType: MessageTypeRunspacePoolState,
+			wantDest: DestinationClient,
+			wantPID:  uuid.Nil,
 		},
 		{
-			name:       "NewPipelineOutput",
-			createFunc: func() *Message { return NewPipelineOutput(rpID, pID, data) },
-			wantType:   MessageTypePipelineOutput,
-			wantDest:   DestinationClient,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewGetAvailableRunspaces",
+			msg:      NewGetAvailableRunspaces(rpID, 12345),
+			wantType: MessageTypeGetAvailableRunspaces,
+			wantDest: DestinationServer,
+			wantPID:  uuid.Nil,
 		},
 		{
-			name:       "NewPipelineState",
-			createFunc: func() *Message { return NewPipelineState(rpID, pID, PipelineStateCompleted, data) },
-			wantType:   MessageTypePipelineState,
-			wantDest:   DestinationClient,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewCreatePipeline",
+			msg:      NewCreatePipeline(rpID, pID, data),
+			wantType: MessageTypeCreatePipeline,
+			wantDest: DestinationServer,
+			wantPID:  pID,
 		},
 		{
-			name:       "NewErrorRecord",
-			createFunc: func() *Message { return NewErrorRecord(rpID, pID, data) },
-			wantType:   MessageTypeErrorRecord,
-			wantDest:   DestinationClient,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewCommandMetadataRequest",
+			msg:      NewCommandMetadataRequest(rpID, pID, data),
+			wantType: MessageTypeGetCommandMetadata,
+			wantDest: DestinationServer,
+			wantPID:  pID,
 		},
 		{
-			name:       "NewPipelineInput",
-			createFunc: func() *Message { return NewPipelineInput(rpID, pID, data) },
-			wantType:   MessageTypePipelineInput,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewErrorRecord",
+			msg:      NewErrorRecord(rpID, pID, data),
+			wantType: MessageTypeErrorRecord,
+			wantDest: DestinationClient,
+			wantPID:  pID,
 		},
 		{
-			name:       "NewEndOfPipelineInput",
-			createFunc: func() *Message { return NewEndOfPipelineInput(rpID, pID) },
-			wantType:   MessageTypeEndOfPipelineInput,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    pID,
+			name:     "NewPipelineInput",
+			msg:      NewPipelineInput(rpID, pID, data),
+			wantType: MessageTypePipelineInput,
+			wantDest: DestinationServer,
+			wantPID:  pID,
 		},
 		{
-			name:       "NewGetAvailableRunspaces",
-			createFunc: func() *Message { return NewGetAvailableRunspaces(rpID, 12345) },
-			wantType:   MessageTypeGetAvailableRunspaces,
-			wantDest:   DestinationServer,
-			wantRPID:   rpID,
-			wantPID:    uuid.Nil,
+			name:     "NewPipelineOutput",
+			msg:      NewPipelineOutput(rpID, pID, data),
+			wantType: MessageTypePipelineOutput,
+			wantDest: DestinationClient,
+			wantPID:  pID,
+		},
+		{
+			name:     "NewPipelineState",
+			msg:      NewPipelineState(rpID, pID, PipelineStateCompleted, data),
+			wantType: MessageTypePipelineState,
+			wantDest: DestinationClient,
+			wantPID:  pID,
+		},
+		{
+			name:     "NewEndOfPipelineInput",
+			msg:      NewEndOfPipelineInput(rpID, pID),
+			wantType: MessageTypeEndOfPipelineInput,
+			wantDest: DestinationServer,
+			wantPID:  pID,
+		},
+		{
+			name:     "NewRunspaceHostCall",
+			msg:      NewRunspaceHostCall(rpID, data),
+			wantType: MessageTypeRunspaceHostCall,
+			wantDest: DestinationClient,
+			wantPID:  uuid.Nil,
+		},
+		{
+			name:     "NewRunspaceHostResponse",
+			msg:      NewRunspaceHostResponse(rpID, data),
+			wantType: MessageTypeRunspaceHostResponse,
+			wantDest: DestinationServer,
+			wantPID:  uuid.Nil,
+		},
+		{
+			name:     "NewPipelineHostCall",
+			msg:      NewPipelineHostCall(rpID, pID, data),
+			wantType: MessageTypePipelineHostCall,
+			wantDest: DestinationClient,
+			wantPID:  pID,
+		},
+		{
+			name:     "NewPipelineHostResponse",
+			msg:      NewPipelineHostResponse(rpID, pID, data),
+			wantType: MessageTypePipelineHostResponse,
+			wantDest: DestinationServer,
+			wantPID:  pID,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := tt.createFunc()
+			msg := tt.msg
+			switch tt.wantType {
+			case MessageTypeEndOfPipelineInput:
+				if len(msg.Data) != 0 {
+					t.Errorf("unexpected end-of-input data %q", msg.Data)
+				}
+			case MessageTypeGetAvailableRunspaces:
+				// TestGetAvailableRunspacesCallID checks the generated data.
+			default:
+				if !bytes.Equal(msg.Data, data) {
+					t.Errorf("payload changed: %q", msg.Data)
+				}
+			}
 
 			if msg.Type != tt.wantType {
 				t.Errorf("Type: got 0x%08X, want 0x%08X", msg.Type, tt.wantType)
@@ -381,8 +424,8 @@ func TestMessageHelpers(t *testing.T) {
 			if msg.Destination != tt.wantDest {
 				t.Errorf("Destination: got %d, want %d", msg.Destination, tt.wantDest)
 			}
-			if msg.RunspaceID != tt.wantRPID {
-				t.Errorf("RunspaceID: got %s, want %s", msg.RunspaceID, tt.wantRPID)
+			if msg.RunspaceID != rpID {
+				t.Errorf("RunspaceID: got %s, want %s", msg.RunspaceID, rpID)
 			}
 			if msg.PipelineID != tt.wantPID {
 				t.Errorf("PipelineID: got %s, want %s", msg.PipelineID, tt.wantPID)
@@ -405,6 +448,27 @@ func BenchmarkGetAvailableRunspaces(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		NewGetAvailableRunspaces(uuid.Nil, 1234567890)
+	}
+}
+
+func TestGetCommandMetadataPipelineID(t *testing.T) {
+	rpID := uuid.New()
+	first := NewGetCommandMetadata(rpID, nil)
+	second := NewGetCommandMetadata(rpID, nil)
+	if first.PipelineID == uuid.Nil || second.PipelineID == uuid.Nil || first.PipelineID == second.PipelineID {
+		t.Fatal("metadata requests need distinct nonzero pipeline IDs")
+	}
+}
+
+func TestStateMessageData(t *testing.T) {
+	rpID, pID := uuid.New(), uuid.New()
+	pool := NewRunspacePoolStateMessage(rpID, RunspacePoolStateClosed, nil)
+	if got := string(pool.Data); got != `<Obj RefId="0"><MS><I32 N="RunspaceState">3</I32></MS></Obj>` {
+		t.Errorf("pool state = %q", got)
+	}
+	pipeline := NewPipelineState(rpID, pID, PipelineStateCompleted, []byte{})
+	if got := string(pipeline.Data); got != `<Obj RefId="0"><MS><I32 N="PipelineState">4</I32></MS></Obj>` {
+		t.Errorf("pipeline state = %q", got)
 	}
 }
 

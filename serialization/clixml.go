@@ -133,11 +133,17 @@ type PSObject struct {
 	Members           map[string]interface{} // Extended properties (MS)
 	OrderedMemberKeys []string               // Optional member serialization order
 	ToString          string
+	ToStringSet       bool        // Include ToString even when empty. Nonempty text is always included.
 	Value             interface{} // Wrapped primitive, object, or collection
 
 	encodeErr     error
 	collectionTag string
 	hasValue      bool // The wire object can explicitly wrap Nil.
+}
+
+// HasToString distinguishes an explicit empty display string from an absent one.
+func (o *PSObject) HasToString() bool {
+	return o != nil && (o.ToStringSet || o.ToString != "")
 }
 
 // Get looks up an extended or adapted property. Extended properties take precedence.
@@ -179,7 +185,7 @@ type EncryptionProvider interface {
 func (o *PSObject) String() string {
 	var seen map[*PSObject]bool
 	for o != nil {
-		if o.ToString != "" {
+		if o.HasToString() {
 			return o.ToString
 		}
 		if o.Value == nil || o.collectionTag != "" {
@@ -235,7 +241,8 @@ type Serializer struct {
 	refCounter int
 	depth      int
 	objRefs    map[*PSObject]int // Track PSObject pointer references to avoid cycles (O(1) lookup)
-	tnRefs     map[string]int    // Track type name references
+	listRefs   map[*TypedList]int
+	tnRefs     map[string]int // Track type name references
 	encryptor  EncryptionProvider
 }
 
@@ -297,6 +304,7 @@ func (s *Serializer) Reset() {
 	s.refCounter = 0
 	s.depth = 0
 	clear(s.objRefs)
+	clear(s.listRefs)
 	clear(s.tnRefs)
 }
 
@@ -417,6 +425,9 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 	if name != nil && !utf8.ValidString(*name) {
 		return fmt.Errorf("%w: property name is not valid UTF-8", ErrInvalidCLIXML)
 	}
+	if s.depth >= DefaultMaxRecursionDepth {
+		return fmt.Errorf("%w: depth %d", ErrMaxRecursionDepth, s.depth)
+	}
 	rv := reflect.ValueOf(v)
 	if v == nil || rv.Kind() == reflect.Pointer && rv.IsNil() {
 		s.buf.WriteString("<Nil")
@@ -424,13 +435,10 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 		s.buf.WriteString("/>")
 		return nil
 	}
-	if s.depth >= DefaultMaxRecursionDepth {
-		return fmt.Errorf("%w: depth %d", ErrMaxRecursionDepth, s.depth)
-	}
 	s.depth++
 	defer func() { s.depth-- }()
 
-	// Check for reference (only for PSObject pointers)
+	// Typed lists check their own references in serializeTypedList.
 	switch v.(type) {
 	case *PSObject:
 		if refID, exists := s.findObjRef(v); exists {
@@ -761,9 +769,9 @@ func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name *string) error {
 		return err
 	}
 
-	s.buf.WriteString("<I32>")
-	s.buf.WriteString(strconv.Itoa(int(val.Value)))
-	s.buf.WriteString("</I32>")
+	if err := s.serializeValue(val.Value); err != nil {
+		return err
+	}
 
 	s.buf.WriteString("</Obj>")
 	return nil
@@ -797,9 +805,16 @@ func (s *Serializer) serializeArray(v reflect.Value, name *string) error {
 
 // serializeTypedList serializes a TypedList with custom TypeNames
 func (s *Serializer) serializeTypedList(list *TypedList, name *string) error {
-	// Allocate RefID
+	if ref, ok := s.listRefs[list]; ok {
+		s.writeObjRef(ref, name)
+		return nil
+	}
+	if s.listRefs == nil {
+		s.listRefs = make(map[*TypedList]int)
+	}
 	refID := s.refCounter
 	s.refCounter++
+	s.listRefs[list] = refID
 
 	s.startObject(refID, name)
 
@@ -912,7 +927,7 @@ func (s *Serializer) serializePSObject(obj *PSObject, name *string) error {
 		return err
 	}
 
-	if obj.ToString != "" {
+	if obj.HasToString() {
 		if err := s.writeStringElement("ToString", nil, obj.ToString); err != nil {
 			return err
 		}
@@ -998,7 +1013,8 @@ type Deserializer struct {
 }
 
 const (
-	// DefaultMaxRecursionDepth is the default limit for CLIXML nesting depth
+	// DefaultMaxRecursionDepth bounds nested values, including the root and leaf.
+	// A collection and its surrounding Obj count as a single value.
 	DefaultMaxRecursionDepth = 100
 )
 

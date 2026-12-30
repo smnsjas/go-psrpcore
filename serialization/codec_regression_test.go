@@ -335,6 +335,91 @@ func TestStringKeyFidelityAndDictionaryCollisions(t *testing.T) {
 	}
 }
 
+func TestToStringPresence(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+	for _, preserve := range []bool{false, true} {
+		d.SetPreserveTypes(preserve)
+		for _, body := range []string{"<I32>42</I32>", "<LST></LST>", "<DCT></DCT>"} {
+			input := `<Obj RefId="0"><ToString></ToString>` + body + "</Obj>"
+			obj, ok := decodeFixture(t, d, []byte(input))[0].(*PSObject)
+			if !ok || obj.String() != "" {
+				t.Fatalf("lost explicit empty display text for %s", input)
+			}
+			got, err := s.SerializeRaw(obj)
+			if err != nil || string(got) != input {
+				t.Errorf("round trip %s: %s, %v", input, got, err)
+			}
+		}
+	}
+	absent := decodeFixture(t, d, []byte("<Obj><I32>42</I32></Obj>"))[0].(*PSObject)
+	if absent.HasToString() || absent.String() != "42" {
+		t.Fatal("missing display string should fall back to the value")
+	}
+	absent.ToStringSet = true
+	if data, err := s.SerializeRaw(absent); err != nil || !bytes.Contains(data, []byte("<ToString></ToString>")) {
+		t.Errorf("explicit empty display text: %s, %v", data, err)
+	}
+	for _, first := range []string{"", "original display text"} {
+		input := "<Obj><ToString>" + first + "</ToString><ToString>second</ToString></Obj>"
+		if _, err := d.Deserialize([]byte(input)); !errors.Is(err, ErrInvalidCLIXML) {
+			t.Errorf("duplicate display text: %v", err)
+		}
+	}
+}
+
+func TestCollectionDepth(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	s := NewSerializer()
+	defer s.Close()
+	for _, leaf := range []any{int32(1), nil} {
+		value := leaf
+		for i := 1; i < DefaultMaxRecursionDepth; i++ {
+			value = []any{value}
+		}
+		data, err := s.SerializeRaw(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decodeFixture(t, d, data); !reflect.DeepEqual(got[0], value) {
+			t.Fatal("nested list changed")
+		}
+		if _, err := s.SerializeRaw([]any{value}); !errors.Is(err, ErrMaxRecursionDepth) {
+			t.Errorf("encoder beyond limit: %v", err)
+		}
+		if _, err := d.Deserialize([]byte("<LST>" + string(data) + "</LST>")); !errors.Is(err, ErrMaxRecursionDepth) {
+			t.Errorf("decoder beyond limit: %v", err)
+		}
+	}
+}
+
+func TestTypedListIdentity(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+	d.SetPreserveTypes(true)
+	list := &TypedList{TypeNames: []string{"Example.List"}}
+	list.Items = []any{list}
+	for range 2 {
+		data, err := s.SerializeMultipleRaw(list, list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := decodeFixture(t, d, data)
+		obj := got[0].(*PSObject)
+		if got[1] != obj || obj.Value.([]any)[0] != obj {
+			t.Fatal("typed list identity lost")
+		}
+	}
+}
+
 func TestDocumentReferencesAndRawSequence(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

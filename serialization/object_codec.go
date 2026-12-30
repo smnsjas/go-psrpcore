@@ -62,7 +62,7 @@ func (d *Deserializer) deserializeObject(se xml.StartElement) (any, error) {
 func (d *Deserializer) finalizeObject(obj *PSObject, usedEarly bool) any {
 	// Keep existing native list and hashtable results for plain containers. A
 	// referenced placeholder must remain the result if a child already holds it.
-	if d.preserveTypes || usedEarly || len(obj.Properties) != 0 || len(obj.Members) != 0 || obj.ToString != "" {
+	if d.preserveTypes || usedEarly || len(obj.Properties) != 0 || len(obj.Members) != 0 || obj.HasToString() {
 		return obj
 	}
 	switch obj.collectionTag {
@@ -87,8 +87,12 @@ func (d *Deserializer) deserializeObjectChild(obj *PSObject, se xml.StartElement
 		obj.TypeNames = typeNames
 		return err
 	case "ToString":
+		if obj.HasToString() {
+			return fmt.Errorf("%w: multiple ToString elements", ErrInvalidCLIXML)
+		}
 		text, err := d.readEscapedString(se)
 		obj.ToString = text
+		obj.ToStringSet = text == ""
 		return err
 	case elemProperties, elemMemberSet:
 		props := &obj.Properties
@@ -101,18 +105,11 @@ func (d *Deserializer) deserializeObjectChild(obj *PSObject, se xml.StartElement
 		return d.deserializeProperties(se, *props)
 	}
 
-	var value any
-	var err error
-	if tag == elemDCT {
-		// Keep the ordered entries until the object's type and metadata are known.
-		value, err = d.deserializeDict()
-	} else {
-		value, err = d.deserializeElement(se)
-	}
+	name, hasName, err := propertyName(se)
 	if err != nil {
 		return err
 	}
-	name, hasName, err := propertyName(se)
+	value, err := d.deserializeObjectValue(se, hasName)
 	if err != nil {
 		return err
 	}
@@ -131,6 +128,21 @@ func (d *Deserializer) deserializeObjectChild(obj *PSObject, se xml.StartElement
 		obj.collectionTag = tag
 	}
 	return nil
+}
+
+// A collection body shares its enclosing object's depth. Named children are
+// separate values, even when their own contents are collections.
+func (d *Deserializer) deserializeObjectValue(se xml.StartElement, named bool) (any, error) {
+	if !named {
+		switch se.Name.Local {
+		case elemLST, elemEnumerable, elemQueue, elemStack:
+			return d.deserializeList(se.Name.Local)
+		case elemDCT:
+			// Keep ordered entries until the object's type and metadata are known.
+			return d.deserializeDict()
+		}
+	}
+	return d.deserializeElement(se)
 }
 
 func (d *Deserializer) deserializeTypeNames(se xml.StartElement) ([]string, error) {

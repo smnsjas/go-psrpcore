@@ -1189,7 +1189,15 @@ func (p *Pool) SendMessages(ctx context.Context, msgs []*messages.Message) error
 // CreatePipeline creates a new pipeline in the runspace pool.
 // Note: For creationXml flow, call StartDispatchLoop() after configuring the transport.
 func (p *Pool) CreatePipeline(command string) (*pipeline.Pipeline, error) {
-	return p.createPipeline(p.ctx, pipeline.New(p, p.id, command))
+	return p.CreatePipelineContext(p.ctx, command)
+}
+
+// CreatePipelineContext limits command registration and acknowledgment to
+// the caller's budget. After creation the pipeline has its own lifetime.
+func (p *Pool) CreatePipelineContext(ctx context.Context, command string) (*pipeline.Pipeline, error) {
+	ctx, cancel := p.operationContext(ctx)
+	defer cancel()
+	return p.createPipeline(ctx, pipeline.New(p, p.id, command))
 }
 
 // CreatePipelineBuilder creates a new pipeline builder in the runspace pool.

@@ -229,7 +229,8 @@ type Pool struct {
 	pipelines sync.Map
 
 	// Channels for message processing
-	doneCh chan struct{}
+	doneCh     chan struct{}
+	userEvents chan *messages.Message
 
 	// Lifecycle
 	ctx                 context.Context
@@ -1303,7 +1304,7 @@ func (p *Pool) validateIncomingIdentity(msg *messages.Message) error {
 		if msg.PipelineID != uuid.Nil {
 			return fmt.Errorf("%w: pool message %#x has a pipeline ID", ErrProtocolViolation, msg.Type)
 		}
-	case messages.MessageTypePipelineState, messages.MessageTypePipelineOutput,
+	case messages.MessageTypePipelineOutput,
 		messages.MessageTypeErrorRecord, messages.MessageTypeWarningRecord, messages.MessageTypeDebugRecord,
 		messages.MessageTypeVerboseRecord, messages.MessageTypeProgressRecord, messages.MessageTypeInformationRecord,
 		messages.MessageTypePipelineHostCall:
@@ -1366,6 +1367,11 @@ func (p *Pool) dispatchPipelineMessage(msg *messages.Message) {
 // dispatchPoolMessage returns true when the receive loop should stop.
 func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (bool, error) {
 	switch msg.Type {
+	case messages.MessageTypePipelineState:
+		// Ignore pool-targeted state notifications (MS-PSRP 3.1.5.4.21).
+		return false, nil
+	case messages.MessageTypeUserEvent:
+		p.deliverUserEvent(msg)
 	case messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
 		return false, p.handleSessionKey(ctx, msg)
 	case messages.MessageTypeSessionCapability:
@@ -1390,21 +1396,7 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 		})
 
 	case messages.MessageTypeRunspacePoolState:
-		stateInfo, err := parseRunspacePoolState(msg.Data)
-		if err != nil {
-			p.logWarn("[dispatch] Failed to parse runspace state (%T)", err)
-			break
-		}
-		switch stateInfo.State {
-		case messages.RunspacePoolStateClosed:
-			// During a client-initiated close, PowerShell can send this
-			// notice before the transport acknowledgment.
-			p.finishCleanup(StateClosed, nil, true)
-			return true, nil
-
-		case messages.RunspacePoolStateBroken:
-			return true, fmt.Errorf("server reported broken state")
-		}
+		return p.handlePoolState(msg.Data)
 
 	case messages.MessageTypeRunspaceAvailability:
 		reply, err := parseRunspaceAvailability(msg.Data)
@@ -1416,6 +1408,25 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 		if reply.id != 0 {
 			p.completeAvailabilityQuery(reply)
 		}
+	}
+	return false, nil
+}
+
+func (p *Pool) handlePoolState(data []byte) (bool, error) {
+	stateInfo, err := parseRunspacePoolState(data)
+	if err != nil {
+		p.logWarn("[dispatch] Failed to parse runspace state (%T)", err)
+		return false, nil
+	}
+	switch stateInfo.State {
+	case messages.RunspacePoolStateClosed:
+		// During a client-initiated close, PowerShell can send this
+		// notice before the transport acknowledgment.
+		p.finishCleanup(StateClosed, nil, true)
+		return true, nil
+
+	case messages.RunspacePoolStateBroken:
+		return true, fmt.Errorf("server reported broken state")
 	}
 	return false, nil
 }
@@ -1441,6 +1452,9 @@ func (p *Pool) finishCleanup(endState State, err error, preserveClosing bool) bo
 		return false
 	}
 	p.terminated = true
+	if p.userEvents != nil {
+		close(p.userEvents)
+	}
 	p.cleanupError = err
 	p.setState(endState)
 	cb := p.securityCallback

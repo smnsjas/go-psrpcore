@@ -40,25 +40,25 @@ type State int
 
 const (
 	// StateNotStarted indicates the pipeline has not been invoked yet.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 0.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 0.
 	StateNotStarted State = iota
 	// StateRunning indicates the pipeline is currently executing.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 1.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 1.
 	StateRunning
 	// StateStopping indicates the pipeline is in the process of stopping.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 2.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 2.
 	StateStopping
 	// StateStopped indicates the pipeline has been stopped.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 3.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 3.
 	StateStopped
 	// StateCompleted indicates the pipeline completed successfully.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 4.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 4.
 	StateCompleted
 	// StateFailed indicates the pipeline failed with an error.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 5.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 5.
 	StateFailed
 	// StateDisconnected indicates the pipeline is in disconnected state.
-	// MS-PSRP Section 2.2.3.9: PSInvocationState value 6.
+	// MS-PSRP Section 2.2.3.5: PSInvocationState value 6.
 	StateDisconnected
 )
 
@@ -438,14 +438,24 @@ func (p *Pipeline) Invoke(ctx context.Context) error {
 // acknowledgment transitions it to Stopped. A failed signal fails the pipeline.
 func (p *Pipeline) Stop(ctx context.Context) error {
 	p.logInfo("Stop called")
+	if err := p.beginStop(nil); err != nil {
+		return err
+	}
+	return p.signalStop(ctx)
+}
+
+func (p *Pipeline) beginStop(reason error) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.state != StateRunning {
-		state := p.state
-		p.mu.Unlock()
-		return fmt.Errorf("%w: cannot stop pipeline that is not running (state=%s)", ErrInvalidState, state)
+		return fmt.Errorf("%w: cannot stop pipeline that is not running (state=%s)", ErrInvalidState, p.state)
 	}
 	p.state = StateStopping
-	p.mu.Unlock()
+	p.err = reason
+	return nil
+}
+
+func (p *Pipeline) signalStop(ctx context.Context) error {
 
 	transport, ok := p.transport.(interface {
 		SignalPipeline(context.Context, uuid.UUID) error
@@ -471,7 +481,7 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 }
 
 // SendInput sends data to the running pipeline's input stream.
-// It serializes the data to CLIXML and sends a PIPELINE_INPUT message (MS-PSRP 2.2.2.13).
+// It serializes the data to CLIXML and sends a PIPELINE_INPUT message (MS-PSRP 2.2.2.17).
 func (p *Pipeline) SendInput(ctx context.Context, data interface{}) error {
 	p.mu.Lock()
 	if p.state != StateRunning {
@@ -499,7 +509,7 @@ func (p *Pipeline) SendInput(ctx context.Context, data interface{}) error {
 
 // SendInputBatch sends multiple input items to the running pipeline in a
 // single transport operation. Each item becomes a separate PIPELINE_INPUT
-// message per MS-PSRP 2.2.2.13, but all messages are batched into one
+// message per MS-PSRP 2.2.2.17, but all messages are batched into one
 // HTTP round trip via multiple <rsp:Stream> elements in the WSMan Send body.
 func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) error {
 	if len(items) == 0 {
@@ -542,7 +552,7 @@ func (p *Pipeline) SendInputBatch(ctx context.Context, items []interface{}) erro
 }
 
 // CloseInput closes the pipeline's input stream.
-// It sends an END_OF_PIPELINE_INPUT message (MS-PSRP 2.2.2.13).
+// It sends an END_OF_PIPELINE_INPUT message (MS-PSRP 2.2.2.18).
 func (p *Pipeline) CloseInput(ctx context.Context) error {
 	p.mu.Lock()
 	if p.state != StateRunning {
@@ -668,8 +678,6 @@ func (p *Pipeline) sendToChannel(
 // If a channel buffer is full, this method will block for up to channelTimeout
 // before returning ErrBufferFull. This prevents unbounded memory growth while
 // avoiding deadlocks with slow consumers.
-//
-//nolint:gocyclo // Message type dispatch with error handling - inherent complexity
 func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 	switch msg.Type {
 	case messages.MessageTypePipelineOutput:
@@ -694,65 +702,7 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 		return p.sendToChannel(p.informationCh, msg, "information")
 
 	case messages.MessageTypePipelineState:
-		deser := serialization.NewDeserializer()
-		defer deser.Close()
-		objs, err := deser.Deserialize(msg.Data)
-		if err != nil {
-			p.Fail(fmt.Errorf("parse pipeline state: %w", err))
-			return nil
-		}
-		if len(objs) != 1 {
-			p.Fail(fmt.Errorf("parse pipeline state: expected one CLIXML object, got %d", len(objs)))
-			return nil
-		}
-
-		// Try to extract PipelineState value - it may be a simple int32 or a complex PSObject
-		var stateVal int32
-		var exception interface{}
-
-		switch v := objs[0].(type) {
-		case int32:
-			// Simple int32 value (used in unit tests)
-			stateVal = v
-		case *serialization.PSObject:
-			value, _ := v.Get("PipelineState")
-			var ok bool
-			stateVal, ok = value.(int32)
-			if !ok {
-				p.Fail(errors.New("parse pipeline state: missing PipelineState"))
-				return nil
-			}
-			exception, _ = v.Get("ExceptionAsErrorRecord")
-
-		default:
-			p.Fail(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v))
-			return nil
-		}
-
-		// MS-PSRP Section 2.2.3.9 - PSInvocationState enum values
-		switch stateVal {
-		case 0: // NotStarted
-			p.transition(StateNotStarted, nil)
-		case 1: // Running
-			p.transition(StateRunning, nil)
-		case 2: // Stopping
-			p.transition(StateStopping, nil)
-		case 3: // Stopped
-			p.transition(StateStopped, nil)
-		case 4: // Completed
-			p.transition(StateCompleted, nil)
-		case 5: // Failed
-			errMsg := "pipeline failed on server"
-			if exception != nil {
-				errMsg = fmt.Sprintf("pipeline failed: %v", exception)
-			}
-			p.transition(StateFailed, errors.New(errMsg))
-		case 6: // Disconnected
-			p.transition(StateDisconnected, nil)
-		default:
-			p.Fail(fmt.Errorf("parse pipeline state: unknown state %d", stateVal))
-		}
-
+		p.handleState(msg.Data)
 	case messages.MessageTypePipelineHostCall:
 		if err := p.ctx.Err(); err != nil {
 			return err
@@ -768,9 +718,78 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 			})
 		}
 		return p.handleHostCall(p.ctx, msg)
+	default:
+		// MS-PSRP 3.1.4.3 requires stopping the affected pipeline. Reserve
+		// the stop before returning, but keep the reader free for other
+		// commands while the transport acknowledges the signal.
+		if p.beginStop(fmt.Errorf("unexpected pipeline message %#x", msg.Type)) == nil {
+			go func() {
+				// signalStop reports transport errors through Wait.
+				_ = p.signalStop(p.ctx)
+			}()
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) handleState(data []byte) {
+	deser := serialization.NewDeserializer()
+	defer deser.Close()
+	objs, err := deser.Deserialize(data)
+	if err != nil {
+		p.Fail(fmt.Errorf("parse pipeline state: %w", err))
+		return
+	}
+	if len(objs) != 1 {
+		p.Fail(fmt.Errorf("parse pipeline state: expected one CLIXML object, got %d", len(objs)))
+		return
 	}
 
-	return nil
+	// Try to extract PipelineState value - it may be a simple int32 or a complex PSObject
+	var stateVal int32
+	var exception interface{}
+
+	switch v := objs[0].(type) {
+	case int32:
+		// Simple int32 value (used in unit tests)
+		stateVal = v
+	case *serialization.PSObject:
+		value, _ := v.Get("PipelineState")
+		var ok bool
+		stateVal, ok = value.(int32)
+		if !ok {
+			p.Fail(errors.New("parse pipeline state: missing PipelineState"))
+			return
+		}
+		exception, _ = v.Get("ExceptionAsErrorRecord")
+
+	default:
+		p.Fail(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v))
+		return
+	}
+
+	switch messages.PipelineState(stateVal) {
+	case messages.PipelineStateNotStarted:
+		p.transition(StateNotStarted, nil)
+	case messages.PipelineStateRunning:
+		p.transition(StateRunning, nil)
+	case messages.PipelineStateStopping:
+		p.transition(StateStopping, nil)
+	case messages.PipelineStateStopped:
+		p.transition(StateStopped, nil)
+	case messages.PipelineStateCompleted:
+		p.transition(StateCompleted, nil)
+	case messages.PipelineStateFailed:
+		errMsg := "pipeline failed on server"
+		if exception != nil {
+			errMsg = fmt.Sprintf("pipeline failed: %v", exception)
+		}
+		p.transition(StateFailed, errors.New(errMsg))
+	case messages.PipelineStateDisconnected:
+		p.transition(StateDisconnected, nil)
+	default:
+		p.Fail(fmt.Errorf("parse pipeline state: unknown state %d", stateVal))
+	}
 }
 
 // handleHostCall processes a PIPELINE_HOST_CALL message and sends a response.
@@ -826,7 +845,12 @@ func (p *Pipeline) transition(newState State, err error) {
 		return
 	}
 	p.state = newState
-	p.err = err
+	// A terminal notification may race with a protocol stop. Retain its cause.
+	if p.err == nil {
+		p.err = err
+	} else if err != nil {
+		p.err = errors.Join(p.err, err)
+	}
 	if !isTerminal(newState) {
 		p.mu.Unlock()
 		return

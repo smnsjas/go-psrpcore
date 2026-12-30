@@ -1,6 +1,7 @@
 package psrpcli
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -48,6 +49,40 @@ func TestPowerShellMetadataAndStop(t *testing.T) {
 	t.Run("stop", func(t *testing.T) {
 		assertPowerShellStop(ctx, t, session)
 	})
+	t.Run("forwarded event", func(t *testing.T) {
+		assertForwardedEvent(ctx, t, session)
+	})
+}
+
+func assertForwardedEvent(ctx context.Context, t *testing.T, session *Session) {
+	t.Helper()
+	events := session.Pool.UserEvents()
+	const script = `Register-EngineEvent -SourceIdentifier PSRPTestEvent -Forward
+New-Event -SourceIdentifier PSRPTestEvent -MessageData 'forwarded-data' | Out-Null`
+	pl, err := session.Pool.CreatePipeline(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl.SetNoInput(true)
+	if err := pl.Invoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event, ok := <-events:
+		if !ok || !bytes.Contains(event.Data, []byte("PSRPTestEvent")) || !bytes.Contains(event.Data, []byte("forwarded-data")) {
+			t.Fatal("missing forwarded event data")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-pl.Done():
+		if err := pl.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }
 
 func assertPowerShellStop(ctx context.Context, t *testing.T, session *Session) {

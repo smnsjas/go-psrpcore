@@ -99,6 +99,32 @@ func TestScalarContent(t *testing.T) {
 	}
 }
 
+func TestFloatText(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+
+	// Go accepts hexadecimal floats and digit separators that PowerShell rejects.
+	for _, input := range []string{
+		"<Db>0x1p2</Db>", "<Sg>-0X1.8P+1</Sg>",
+		"<Db>1_000</Db>", "<Sg>1e1_0</Sg>",
+	} {
+		if got, err := d.Deserialize([]byte(input)); err == nil || got != nil {
+			t.Errorf("Deserialize(%q) = %v, %v, want an error", input, got, err)
+		}
+	}
+
+	const input = "<Sg>+.5</Sg><Db>-1.25E+2</Db><Sg>-INF</Sg><Db>INF</Db><Db>NaN</Db>"
+	got := decodeFixture(t, d, []byte(input))
+	want := []any{float32(0.5), -125.0, float32(math.Inf(-1)), math.Inf(1)}
+	if len(got) != len(want)+1 || !reflect.DeepEqual(got[:len(want)], want) {
+		t.Fatalf("decoded floats = %#v", got)
+	}
+	if last, ok := got[len(want)].(float64); !ok || !math.IsNaN(last) {
+		t.Errorf("expected NaN, got %v", got[len(want)])
+	}
+}
+
 func TestPrimitiveLimits(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

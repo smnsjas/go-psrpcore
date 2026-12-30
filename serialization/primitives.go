@@ -338,10 +338,10 @@ func decodePrimitive(tag, text string) (any, error) {
 	case "B":
 		return decodeBoolean(text)
 	case "Sg":
-		val, err := strconv.ParseFloat(text, 32)
+		val, err := decodeFloat(text, 32)
 		return float32(val), err
 	case "Db":
-		return strconv.ParseFloat(text, 64)
+		return decodeFloat(text, 64)
 	case "D":
 		return Decimal(text), validateDecimal(text)
 	case "BA":
@@ -360,6 +360,14 @@ func decodePrimitive(tag, text string) (any, error) {
 	default:
 		return decodeInteger(tag, text)
 	}
+}
+
+func decodeFloat(text string, bits int) (float64, error) {
+	// ParseFloat also accepts Go hexadecimal literals and digit separators.
+	if strings.ContainsAny(text, "xX_") {
+		return 0, fmt.Errorf("%w: invalid floating-point literal", ErrInvalidCLIXML)
+	}
+	return strconv.ParseFloat(text, bits)
 }
 
 func decodeBoolean(text string) (bool, error) {

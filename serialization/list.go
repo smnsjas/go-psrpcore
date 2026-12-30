@@ -14,7 +14,7 @@ func (s *Serializer) serializeArray(v reflect.Value, name *string) error {
 
 	s.startObject(refID, name)
 
-	if err := s.writeTypeNames([]string{"System.Object[]", "System.Array", typeNameObject}); err != nil {
+	if err := s.writeTypeNames([]string{"System.Object[]", typeNameArray, typeNameObject}); err != nil {
 		return err
 	}
 

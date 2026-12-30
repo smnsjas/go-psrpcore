@@ -317,10 +317,30 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 		return s.serializeProperties(elemMemberSet, name, val, nil)
 
 	case objects.ErrorRecord:
-		return s.serializePSObject(ErrorRecordToPSObject(&val), name)
+		return s.serializeErrorRecord(&val, name)
 
 	case *objects.ErrorRecord:
-		return s.serializePSObject(ErrorRecordToPSObject(val), name)
+		return s.serializeErrorRecord(val, name)
+
+	case objects.DebugRecord:
+		return s.serializeDiagnostic(debugRecordType, val.Message, val.InvocationInfo, name)
+	case *objects.DebugRecord:
+		return s.serializeDiagnostic(debugRecordType, val.Message, val.InvocationInfo, name)
+
+	case objects.WarningRecord:
+		return s.serializeDiagnostic(warningRecordType, val.Message, val.InvocationInfo, name)
+	case *objects.WarningRecord:
+		return s.serializeDiagnostic(warningRecordType, val.Message, val.InvocationInfo, name)
+
+	case objects.VerboseRecord:
+		return s.serializeDiagnostic(verboseRecordType, val.Message, val.InvocationInfo, name)
+	case *objects.VerboseRecord:
+		return s.serializeDiagnostic(verboseRecordType, val.Message, val.InvocationInfo, name)
+
+	case objects.InformationRecord:
+		return s.serializeInformation(&val, name)
+	case *objects.InformationRecord:
+		return s.serializeInformation(val, name)
 
 	case objects.ProgressRecord:
 		return s.serializeProgressRecord(&val, name)

@@ -10,7 +10,8 @@ type HostInfo struct {
 	UseRunspaceHost bool             `xml:"_useRunspaceHost"`
 }
 
-// HostDefaultData represents the default host data.
+// HostDefaultData holds console defaults. The current PSRP encoder rejects
+// nonempty Data because it cannot yet encode the typed host settings.
 type HostDefaultData struct {
-	Data map[string]interface{} `xml:"data>entry"`
+	Data map[string]any `xml:"data>entry"`
 }

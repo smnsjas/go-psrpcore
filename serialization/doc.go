@@ -14,11 +14,11 @@
 // [PSObject] or [TypedList] pointer to encode shared references. Ordinary
 // Go maps and slices are encoded by value.
 //
-// [TimeSpan] uses 100-nanosecond ticks. Durations with calendar years or
-// months are unsupported. For enums with an underlying type other than
-// int32, use [PSObject] with the enum type names, display text and a Value
-// of the appropriate integer type. Information records use [PSObject]
-// for their remoting properties.
+// [TimeSpan] uses 100-nanosecond ticks. As in PowerShell, whole years
+// become 365 days each and remaining months become 30 days each.
+// For enums with an underlying type other than int32, use [PSObject]
+// with the enum type names, display text and a Value of the appropriate
+// integer type. Information records use [PSObject] for remoting properties.
 //
 // See [2.2.5] of MS-PSRP for the serialization rules.
 //

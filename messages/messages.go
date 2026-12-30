@@ -58,9 +58,11 @@
 package messages
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/google/uuid"
 )
@@ -184,115 +186,44 @@ type Message struct {
 	Data        []byte // CLIXML encoded
 }
 
-// Encode serializes the message to bytes.
-// Format: Destination (4) + MessageType (4) + RPID (16) + PID (16) + Data
-// All fields are little-endian per .NET serialization conventions.
-// Reference: MS-PSRP Section 2.2.1, Section 2.2.5.2
+// Encode returns a new PSRP header and a copy of the payload.
 func (m *Message) Encode() ([]byte, error) {
 	buf := make([]byte, HeaderSize+len(m.Data))
-
-	// Destination (4 bytes, little-endian) - MS-PSRP 2.2.1
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(m.Destination))
-
-	// MessageType (4 bytes, little-endian) - MS-PSRP 2.2.1
+	binary.LittleEndian.PutUint32(buf[:4], uint32(m.Destination))
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(m.Type))
-
-	// RunspacePool ID (16 bytes, .NET GUID format) - MS-PSRP 2.2.1
-	rpidBytes := uuidToLittleEndianBytes(m.RunspaceID)
-	copy(buf[8:24], rpidBytes)
-
-	// Pipeline ID (16 bytes, .NET GUID format) - MS-PSRP 2.2.1
-	pidBytes := uuidToLittleEndianBytes(m.PipelineID)
-	copy(buf[24:40], pidBytes)
-
-	// Data (variable length, CLIXML encoded)
-	copy(buf[40:], m.Data)
-
+	copyGUID(buf[8:24], m.RunspaceID[:])
+	copyGUID(buf[24:HeaderSize], m.PipelineID[:])
+	copy(buf[HeaderSize:], m.Data)
 	return buf, nil
 }
 
-// Decode deserializes a message from bytes.
-// All fields are little-endian per .NET serialization conventions.
-// Reference: MS-PSRP Section 2.2.1, Section 2.2.5.2
+// Decode reads a complete PSRP message and copies its payload. The caller can
+// reuse data immediately. Destination and message type are preserved as sent.
+// Session-specific identity and routing checks belong to the receiver.
 func Decode(data []byte) (*Message, error) {
 	if len(data) < HeaderSize {
 		return nil, fmt.Errorf("%w: got %d bytes, need at least %d", ErrMessageTooShort, len(data), HeaderSize)
 	}
 
-	m := &Message{}
-
-	// Destination (4 bytes, little-endian) - MS-PSRP 2.2.1
-	m.Destination = Destination(binary.LittleEndian.Uint32(data[0:4]))
-
-	// MessageType (4 bytes, little-endian) - MS-PSRP 2.2.1
-	m.Type = MessageType(binary.LittleEndian.Uint32(data[4:8]))
-
-	// RunspacePool ID (16 bytes, .NET GUID format) - MS-PSRP 2.2.1
-	rpid, err := uuidFromLittleEndianBytes(data[8:24])
-	if err != nil {
-		return nil, fmt.Errorf("decode RPID: %w", err)
+	m := &Message{
+		Destination: Destination(binary.LittleEndian.Uint32(data[:4])),
+		Type:        MessageType(binary.LittleEndian.Uint32(data[4:8])),
 	}
-	m.RunspaceID = rpid
-
-	// Pipeline ID (16 bytes, .NET GUID format) - MS-PSRP 2.2.1
-	pid, err := uuidFromLittleEndianBytes(data[24:40])
-	if err != nil {
-		return nil, fmt.Errorf("decode PID: %w", err)
-	}
-	m.PipelineID = pid
-
-	// Data (remaining bytes)
+	copyGUID(m.RunspaceID[:], data[8:24])
+	copyGUID(m.PipelineID[:], data[24:HeaderSize])
 	if len(data) > HeaderSize {
-		m.Data = make([]byte, len(data)-HeaderSize)
-		copy(m.Data, data[HeaderSize:])
+		m.Data = bytes.Clone(data[HeaderSize:])
 	}
-
 	return m, nil
 }
 
-// uuidToLittleEndianBytes converts a UUID to little-endian byte representation.
-// .NET stores GUIDs in little-endian format, so we need to swap the byte order
-// for the first three components while keeping the last two as-is.
-func uuidToLittleEndianBytes(u uuid.UUID) []byte {
-	b := make([]byte, 16)
-	ub := u[:]
-
-	// Time-low (4 bytes) - reverse for little-endian
-	b[0], b[1], b[2], b[3] = ub[3], ub[2], ub[1], ub[0]
-
-	// Time-mid (2 bytes) - reverse for little-endian
-	b[4], b[5] = ub[5], ub[4]
-
-	// Time-hi-and-version (2 bytes) - reverse for little-endian
-	b[6], b[7] = ub[7], ub[6]
-
-	// Clock-seq and node (8 bytes) - keep as-is (already in correct order)
-	copy(b[8:], ub[8:])
-
-	return b
-}
-
-// uuidFromLittleEndianBytes converts little-endian bytes to a UUID.
-func uuidFromLittleEndianBytes(b []byte) (uuid.UUID, error) {
-	if len(b) != 16 {
-		return uuid.Nil, fmt.Errorf("invalid UUID bytes: expected 16, got %d", len(b))
-	}
-
-	var u uuid.UUID
-
-	// Time-low (4 bytes) - reverse from little-endian
-	u[0], u[1], u[2], u[3] = b[3], b[2], b[1], b[0]
-
-	// Time-mid (2 bytes) - reverse from little-endian
-	u[4], u[5] = b[5], b[4]
-
-	// Time-hi-and-version (2 bytes) - reverse from little-endian
-	u[6], u[7] = b[7], b[6]
-
-	// Clock-seq and node (8 bytes) - keep as-is
-	copy(u[8:], b[8:])
-
-	return u, nil
+// copyGUID converts between UUID and .NET GUID byte order in either direction.
+// Only the first three fields change byte order.
+func copyGUID(dst, src []byte) {
+	binary.LittleEndian.PutUint32(dst[:4], binary.BigEndian.Uint32(src[:4]))
+	binary.LittleEndian.PutUint16(dst[4:6], binary.BigEndian.Uint16(src[4:6]))
+	binary.LittleEndian.PutUint16(dst[6:8], binary.BigEndian.Uint16(src[6:8]))
+	copy(dst[8:16], src[8:16])
 }
 
 // Helper functions for creating specific message types
@@ -405,14 +336,15 @@ func NewCommandMetadataRequest(runspaceID, pipelineID uuid.UUID, data []byte) *M
 
 // NewGetAvailableRunspaces creates a GET_AVAILABLE_RUNSPACES message.
 // This message queries the server for the number of available runspaces.
-// Reference: MS-PSRP Section 2.2.2.6
-// callID is an arbitrary request identifier (typically increments).
+// MS-PSRP 2.2.2.11 specifies one signed 64-bit call ID and no type names.
 func NewGetAvailableRunspaces(runspaceID uuid.UUID, callID int64) *Message {
-	// Per MS-PSRP 2.2.2.6, the Data field is a Complex Object with an
-	// extended property "ci" (Call ID) of type Signed long (I64).
-	// The Complex Object has no associated type names.
-	// Format: <Obj RefId="0"><MS><I64 N="ci">N</I64></MS></Obj>
-	data := []byte(fmt.Sprintf(`<Obj RefId="0"><MS><I64 N="ci">%d</I64></MS></Obj>`, callID))
+	const prefix = `<Obj RefId="0"><MS><I64 N="ci">`
+	const suffix = `</I64></MS></Obj>`
+	const maxInt64Len = 20 // Sign and 19 decimal digits.
+	data := make([]byte, 0, len(prefix)+maxInt64Len+len(suffix))
+	data = append(data, prefix...)
+	data = strconv.AppendInt(data, callID, 10)
+	data = append(data, suffix...)
 
 	return &Message{
 		Destination: DestinationServer,

@@ -3,7 +3,9 @@ package messages
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/google/uuid"
@@ -88,42 +90,28 @@ func TestMessageEncodeDecodeRoundTrip(t *testing.T) {
 }
 
 func TestDecodeErrors(t *testing.T) {
-	tests := []struct {
-		name    string
-		data    []byte
-		wantErr error
-	}{
-		{
-			name:    "empty data",
-			data:    []byte{},
-			wantErr: ErrMessageTooShort,
-		},
-		{
-			name:    "too short",
-			data:    make([]byte, 10),
-			wantErr: ErrMessageTooShort,
-		},
-		{
-			name:    "exactly header size",
-			data:    make([]byte, HeaderSize),
-			wantErr: nil, // Should succeed with empty data
-		},
+	for n := range HeaderSize {
+		if got, err := Decode(make([]byte, n)); got != nil || !errors.Is(err, ErrMessageTooShort) {
+			t.Errorf("Decode(%d bytes) = %v, %v, want ErrMessageTooShort", n, got, err)
+		}
 	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := Decode(tt.data)
-			if tt.wantErr != nil {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				if !bytes.Contains([]byte(err.Error()), []byte(tt.wantErr.Error())) {
-					t.Errorf("expected error containing %q, got %q", tt.wantErr, err)
-				}
-			} else if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-		})
+func TestMessagePayloadOwnership(t *testing.T) {
+	data := []byte("<S>value</S>")
+	m := NewPipelineOutput(uuid.New(), uuid.New(), data)
+	wire, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	decoded, err := Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(wire)
+	if got := string(decoded.Data); got != "<S>value</S>" {
+		t.Fatalf("payload changed after reusing input buffers: %q", got)
 	}
 }
 
@@ -159,19 +147,10 @@ func TestUUIDLittleEndianConversion(t *testing.T) {
 	// Test UUID: 12345678-1234-1234-1234-123456789abc
 	testUUID := uuid.MustParse("12345678-1234-1234-1234-123456789abc")
 
-	// Convert to little-endian
-	leBytes := uuidToLittleEndianBytes(testUUID)
-
-	if len(leBytes) != 16 {
-		t.Fatalf("expected 16 bytes, got %d", len(leBytes))
-	}
-
-	// Convert back
-	converted, err := uuidFromLittleEndianBytes(leBytes)
-	if err != nil {
-		t.Fatalf("uuidFromLittleEndianBytes failed: %v", err)
-	}
-
+	var leBytes [16]byte
+	copyGUID(leBytes[:], testUUID[:])
+	var converted uuid.UUID
+	copyGUID(converted[:], leBytes[:])
 	if converted != testUUID {
 		t.Errorf("UUID round-trip failed: got %s, want %s", converted, testUUID)
 	}
@@ -182,7 +161,7 @@ func TestUUIDLittleEndianConversion(t *testing.T) {
 	// Little-endian should reverse first 3 components:
 	// Expected: 78 56 34 12 34 12 34 12 12 34 12 34 56 78 9a bc
 	expected := []byte{0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}
-	if !bytes.Equal(leBytes, expected) {
+	if !bytes.Equal(leBytes[:], expected) {
 		t.Errorf("UUID little-endian bytes mismatch:\ngot:  %x\nwant: %x", leBytes, expected)
 	}
 }
@@ -209,18 +188,17 @@ func TestMessageTypes(t *testing.T) {
 		{"RUNSPACE_AVAILABILITY", MessageTypeRunspaceAvailability, 0x00021004},
 		{"GET_AVAILABLE_RUNSPACES", MessageTypeGetAvailableRunspaces, 0x00021007},
 		{"USER_EVENT", MessageTypeUserEvent, 0x00021008},
-		{"APPLICATION_PRIVATE", MessageTypeApplicationPrivate, 0x00021009},
+		{"APPLICATION_PRIVATE_DATA", MessageTypeApplicationPrivate, 0x00021009},
 		{"GET_COMMAND_METADATA", MessageTypeGetCommandMetadata, 0x0002100A},
 		{"RUNSPACEPOOL_INIT_DATA", MessageTypeRunspacePoolInitData, 0x0002100B},
 		{"RESET_RUNSPACE_STATE", MessageTypeResetRunspaceState, 0x0002100C},
 
 		// Host callback messages
-		{"RUNSPACE_HOST_CALL", MessageTypeRunspaceHostCall, 0x00021100},
-		{"RUNSPACE_HOST_RESPONSE", MessageTypeRunspaceHostResponse, 0x00021101},
+		{"RUNSPACEPOOL_HOST_CALL", MessageTypeRunspaceHostCall, 0x00021100},
+		{"RUNSPACEPOOL_HOST_RESPONSE", MessageTypeRunspaceHostResponse, 0x00021101},
 
 		// Pipeline messages
 		{"CREATE_PIPELINE", MessageTypeCreatePipeline, 0x00021006},
-		{"SIGNAL", MessageTypeSignal, 0x00041001},
 		{"PIPELINE_INPUT", MessageTypePipelineInput, 0x00041002},
 		{"END_OF_PIPELINE_INPUT", MessageTypeEndOfPipelineInput, 0x00041003},
 		{"PIPELINE_OUTPUT", MessageTypePipelineOutput, 0x00041004},
@@ -233,6 +211,10 @@ func TestMessageTypes(t *testing.T) {
 		{"INFORMATION_RECORD", MessageTypeInformationRecord, 0x00041011},
 		{"PIPELINE_HOST_CALL", MessageTypePipelineHostCall, 0x00041100},
 		{"PIPELINE_HOST_RESPONSE", MessageTypePipelineHostResponse, 0x00041101},
+
+		// Legacy API values outside MS-PSRP 2.2.1.
+		{"Signal", MessageTypeSignal, 0x00041001},
+		{"DisconnectRunspacePool", MessageTypeDisconnectRunspacePool, 0x0001000C},
 	}
 
 	for _, tt := range tests {
@@ -255,15 +237,15 @@ func TestDestinationValues(t *testing.T) {
 
 func BenchmarkMessageEncode(b *testing.B) {
 	msg := &Message{
-		Destination: DestinationServer,
+		Destination: DestinationClient,
 		Type:        MessageTypePipelineOutput,
 		RunspaceID:  uuid.New(),
 		PipelineID:  uuid.New(),
 		Data:        make([]byte, 1024),
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	b.ReportAllocs()
+	for b.Loop() {
 		_, err := msg.Encode()
 		if err != nil {
 			b.Fatal(err)
@@ -273,7 +255,7 @@ func BenchmarkMessageEncode(b *testing.B) {
 
 func BenchmarkMessageDecode(b *testing.B) {
 	msg := &Message{
-		Destination: DestinationServer,
+		Destination: DestinationClient,
 		Type:        MessageTypePipelineOutput,
 		RunspaceID:  uuid.New(),
 		PipelineID:  uuid.New(),
@@ -285,8 +267,8 @@ func BenchmarkMessageDecode(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	b.ReportAllocs()
+	for b.Loop() {
 		_, err := Decode(encoded)
 		if err != nil {
 			b.Fatal(err)
@@ -380,20 +362,12 @@ func TestMessageHelpers(t *testing.T) {
 			wantPID:    pID,
 		},
 		{
-			name: "NewGetAvailableRunspaces",
-			createFunc: func() *Message {
-				msg := NewGetAvailableRunspaces(rpID, 12345)
-				// Verify it's a Complex Object with ci property per MS-PSRP 2.2.2.6
-				expected := `<Obj RefId="0"><MS><I64 N="ci">12345</I64></MS></Obj>`
-				if string(msg.Data) != expected {
-					panic(fmt.Sprintf("unexpected data: %s", msg.Data))
-				}
-				return msg
-			},
-			wantType: MessageTypeGetAvailableRunspaces,
-			wantDest: DestinationServer,
-			wantRPID: rpID,
-			wantPID:  uuid.Nil,
+			name:       "NewGetAvailableRunspaces",
+			createFunc: func() *Message { return NewGetAvailableRunspaces(rpID, 12345) },
+			wantType:   MessageTypeGetAvailableRunspaces,
+			wantDest:   DestinationServer,
+			wantRPID:   rpID,
+			wantPID:    uuid.Nil,
 		},
 	}
 
@@ -414,6 +388,23 @@ func TestMessageHelpers(t *testing.T) {
 				t.Errorf("PipelineID: got %s, want %s", msg.PipelineID, tt.wantPID)
 			}
 		})
+	}
+}
+
+func TestGetAvailableRunspacesCallID(t *testing.T) {
+	for _, id := range []int64{math.MinInt64, -1, 0, 12345, math.MaxInt64} {
+		msg := NewGetAvailableRunspaces(uuid.Nil, id)
+		want := fmt.Sprintf(`<Obj RefId="0"><MS><I64 N="ci">%d</I64></MS></Obj>`, id)
+		if string(msg.Data) != want {
+			t.Errorf("call ID %d: got %q, want %q", id, msg.Data, want)
+		}
+	}
+}
+
+func BenchmarkGetAvailableRunspaces(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		NewGetAvailableRunspaces(uuid.Nil, 1234567890)
 	}
 }
 

@@ -100,15 +100,10 @@ func FuzzUUIDConversion(f *testing.F) {
 			return // Skip invalid UUID bytes
 		}
 
-		// Convert to little-endian and back
-		leBytes := uuidToLittleEndianBytes(original)
-
-		recovered, err := uuidFromLittleEndianBytes(leBytes)
-		if err != nil {
-			t.Fatalf("uuidFromLittleEndianBytes failed: %v", err)
-		}
-
-		// Verify round-trip
+		var wire [16]byte
+		var recovered uuid.UUID
+		copyGUID(wire[:], original[:])
+		copyGUID(recovered[:], wire[:])
 		if recovered != original {
 			t.Errorf("UUID round-trip failed: got %v, want %v", recovered, original)
 		}

@@ -184,6 +184,30 @@ type RemoteHostCall struct {
 	MethodParameters []interface{} // mp - Method-specific parameters
 }
 
+// RequiresResponse reports whether the caller expects a host response.
+// PowerShell uses -100 for notifications. A method with no return value
+// must never receive a response, even with a different call ID (MS-PSRP 2.2.3.17).
+func (call *RemoteHostCall) RequiresResponse() bool {
+	return requiresResponse(call.CallID, call.MethodID)
+}
+
+func requiresResponse(callID int64, m MethodID) bool {
+	switch m {
+	case MethodIDSetShouldExit, MethodIDEnterNestedPrompt, MethodIDExitNestedPrompt,
+		MethodIDNotifyBeginApplication, MethodIDNotifyEndApplication,
+		MethodIDWrite1, MethodIDWrite2, MethodIDWriteLine1, MethodIDWriteLine2, MethodIDWriteLine3,
+		MethodIDWriteErrorLine, MethodIDWriteDebugLine, MethodIDWriteProgress,
+		MethodIDWriteVerboseLine, MethodIDWriteWarningLine,
+		MethodIDSetForegroundColor, MethodIDSetBackgroundColor, MethodIDSetCursorPosition,
+		MethodIDSetWindowPosition, MethodIDSetCursorSize, MethodIDSetBufferSize,
+		MethodIDSetWindowSize, MethodIDSetWindowTitle, MethodIDFlushInputBuffer,
+		MethodIDSetBufferContents1, MethodIDSetBufferContents2, MethodIDScrollBufferContents,
+		MethodIDPushRunspace, MethodIDPopRunspace:
+		return false
+	}
+	return callID != -100
+}
+
 // RemoteHostResponse represents a host callback response to the server.
 // Corresponds to Microsoft.PowerShell.Remoting.Internal.RemoteHostResponse
 type RemoteHostResponse struct {

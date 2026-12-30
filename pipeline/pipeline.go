@@ -803,7 +803,7 @@ func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) er
 	// Execute the host callback
 	h := p.transport.Host()
 	response := host.NewCallbackHandler(h).HandleCall(call)
-	if call.CallID == -100 {
+	if !call.RequiresResponse() {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {

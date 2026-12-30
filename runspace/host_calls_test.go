@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	voidHostCallID    = -100
 	firstNotice       = "first"
 	secondNotice      = "second"
 	interruptedNotice = "interrupted"
@@ -44,6 +45,30 @@ func (h notificationTestHost) HandleHostCall(ctx context.Context, call *host.Rem
 		}
 	}
 	return nil
+}
+
+func TestOneWayCallWithPositiveID(t *testing.T) {
+	tr := newMockTransport()
+	p := New(tr, uuid.New())
+	defer p.cleanup(StateClosed, nil)
+	h := notificationTestHost{host.NewNullHost(), make(chan string, 1), nil}
+	if err := p.SetHost(h); err != nil {
+		t.Fatal(err)
+	}
+	p.ResumeOpened()
+	data, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{
+		CallID: 9, MethodID: host.MethodIDWriteLine2, MethodParameters: []any{secondNotice},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := hostCallJob{ctx: t.Context(), msg: messages.NewRunspaceHostCall(p.ID(), data)}
+	if err := p.handleHostCall(job); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.called) != 1 || <-h.called != secondNotice || tr.writeBuf.Len() != 0 {
+		t.Fatal("expected local notification without a response")
+	}
 }
 
 func TestPipelineNotificationsHonorCompletion(t *testing.T) {

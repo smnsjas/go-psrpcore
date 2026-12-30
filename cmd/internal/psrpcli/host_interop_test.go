@@ -69,12 +69,12 @@ func TestPowerShellHostInterop(t *testing.T) {
 		name, script string
 		fail         bool
 	}{
-		{"prompt", `$d=[System.Management.Automation.Host.FieldDescription]::new('Value'); $d.Label='Label'; $d.HelpMessage='Help'; $Host.UI.Prompt('cap','msg',@($d)).Value -eq 'observed'`, false},
-		{"choice", `$c=[System.Management.Automation.Host.ChoiceDescription]::new('Label','Help'); $Host.UI.PromptForChoice('cap','msg',@($c),0) -eq 0`, false},
+		{"prompt", `$d=[System.Management.Automation.Host.FieldDescription]::new('Value'); $d.Label='Label'; $d.HelpMessage='Help'; $Host.UI.Prompt('cap','msg',[System.Management.Automation.Host.FieldDescription[]]@($d)).Value -eq 'observed'`, false},
+		{"choice", `$c=[System.Management.Automation.Host.ChoiceDescription]::new('Label','Help'); $Host.UI.PromptForChoice('cap','msg',[System.Management.Automation.Host.ChoiceDescription[]]@($c),0) -eq 0`, false},
 		{"read", `$Host.UI.ReadLine() -eq 'local input'`, false},
 		{"exception", `try { $null = $Host.UI.ReadLine(); $false } catch { $true }`, true},
 		{"credential", `$c = $Host.UI.PromptForCredential('fixture','test','',''); $c.UserName -eq 'example' -and $c.Password.Length -eq 12`, false},
-		{"secure", `$s = $Host.UI.ReadLineAsSecureString(); $s.Length -eq 9 -and (ConvertFrom-SecureString $s -AsPlainText) -eq 'fixture ✓'`, false},
+		{"secure", `$s = $Host.UI.ReadLineAsSecureString(); $s.Length -eq 9 -and [System.Net.NetworkCredential]::new('', $s).Password -eq 'fixture ✓'`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)

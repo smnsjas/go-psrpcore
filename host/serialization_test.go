@@ -288,6 +288,26 @@ func TestHostResponseWireContract(t *testing.T) {
 	}
 }
 
+func TestHostResponseMethods(t *testing.T) {
+	// Literal identifiers from the return value column of MS-PSRP 2.2.3.17.
+	for id := MethodID(1); id <= 56; id++ {
+		want := true
+		switch id {
+		case 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+			28, 30, 32, 34, 36, 38, 40, 42, 47, 48, 49, 51, 52, 53:
+			want = false
+		}
+		call := &RemoteHostCall{MethodID: id, CallID: 7}
+		if call.RequiresResponse() != want {
+			t.Errorf("method %d: response required = %t, want %t", id, !want, want)
+		}
+		resp := &RemoteHostResponse{MethodID: id, CallID: 7, ExceptionRaised: true}
+		if _, err := EncodeRemoteHostResponse(resp); (err == nil) != want {
+			t.Errorf("method %d: response allowed = %t, want %t", id, err == nil, want)
+		}
+	}
+}
+
 func TestDecodeRemoteHostResponse_MissingMethod(t *testing.T) {
 	if _, err := DecodeRemoteHostResponse([]byte(`<Obj RefId="0"><MS><I64 N="ci">1</I64></MS></Obj>`)); err == nil {
 		t.Error("accepted response without method ID")

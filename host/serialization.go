@@ -140,7 +140,7 @@ func EncodeRemoteHostResponse(response *RemoteHostResponse) ([]byte, error) {
 func EncodeRemoteHostResponseWithEncryption(
 	response *RemoteHostResponse, provider serialization.EncryptionProvider,
 ) ([]byte, error) {
-	if response == nil || response.MethodID <= 0 || response.CallID == -100 {
+	if response == nil || response.MethodID <= 0 || !requiresResponse(response.CallID, response.MethodID) {
 		return nil, errors.New("invalid host response")
 	}
 	field, value := resultField, response.ReturnValue

@@ -611,11 +611,10 @@ func TestHostCallbackDuringOpen(t *testing.T) {
 		t.Fatalf("failed to queue capability message: %v", err)
 	}
 
-	// Queue a RUNSPACEPOOL_HOST_CALL (WriteErrorLine) before RUNSPACEPOOL_STATE
+	// GetName requires a response before the handshake can complete.
 	hostCall := &host.RemoteHostCall{
-		CallID:           1,
-		MethodID:         host.MethodIDWriteErrorLine,
-		MethodParameters: []interface{}{"test error"},
+		CallID:   1,
+		MethodID: host.MethodIDGetName,
 	}
 	hostCallData, encodeErr := host.EncodeRemoteHostCall(hostCall)
 	if encodeErr != nil {
@@ -680,8 +679,8 @@ func TestHostCallbackDuringOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to decode host response: %v", err)
 	}
-	if response.CallID != 1 {
-		t.Errorf("expected CallID 1, got %d", response.CallID)
+	if response.CallID != 1 || response.MethodID != host.MethodIDGetName {
+		t.Errorf("unexpected response to GetName: %v", response)
 	}
 	if response.ExceptionRaised {
 		t.Errorf("expected no exception, got: %v", response.ReturnValue)

@@ -919,40 +919,27 @@ func TestPipeline_HandleMessage_Streams(t *testing.T) {
 
 func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	call := &host.RemoteHostCall{
-		CallID:           123,
-		MethodID:         host.MethodIDWriteLine2,
-		MethodParameters: []interface{}{"test host call"},
-	}
-
-	callData, err := host.EncodeRemoteHostCall(call)
-	if err != nil {
-		t.Fatalf("EncodeRemoteHostCall failed: %v", err)
-	}
-
-	msg := &messages.Message{
-		Type:       messages.MessageTypePipelineHostCall,
-		PipelineID: p.ID(),
-		Data:       callData,
-	}
-
-	if err := p.HandleMessage(msg); err != nil {
-		t.Fatalf("HandleMessage failed: %v", err)
-	}
-
-	sent := transport.GetSent()
-	if len(sent) < 2 {
-		t.Errorf("expected host response message, got %d messages", len(sent))
-	} else {
-		lastMsg := sent[len(sent)-1]
-		if lastMsg.Type != messages.MessageTypePipelineHostResponse {
-			t.Errorf("expected PipelineHostResponse, got %v", lastMsg.Type)
+	p := NewWithID(transport, uuid.New(), uuid.New())
+	defer p.Cancel()
+	for _, call := range []*host.RemoteHostCall{
+		{CallID: 123, MethodID: host.MethodIDWriteLine2, MethodParameters: []any{"test host call"}},
+		{CallID: 124, MethodID: host.MethodIDReadLine},
+	} {
+		data, err := host.EncodeRemoteHostCall(call)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if err := p.HandleMessage(messages.NewPipelineHostCall(p.runspaceID, p.ID(), data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sent := transport.GetSent()
+	if len(sent) != 1 || sent[0].Type != messages.MessageTypePipelineHostResponse {
+		t.Fatalf("expected only a ReadLine response, got %d messages", len(sent))
+	}
+	response, err := host.DecodeRemoteHostResponse(sent[0].Data)
+	if err != nil || response.CallID != 124 || response.MethodID != host.MethodIDReadLine {
+		t.Fatalf("ReadLine response = %v, %v", response, err)
 	}
 }
 

@@ -9,8 +9,6 @@ import (
 	"github.com/smnsjas/go-psrpcore/messages"
 )
 
-const voidHostCallID = -100
-
 type hostCallJob struct {
 	ctx               context.Context
 	msg               *messages.Message
@@ -79,7 +77,8 @@ func (p *Pool) handleHostCall(job hostCallJob) error {
 	if err != nil {
 		return fmt.Errorf("decode host call: %w", err)
 	}
-	parent, stopNotification := job.callbackContext(call.CallID)
+	reply := call.RequiresResponse()
+	parent, stopNotification := job.callbackContext(reply)
 	defer stopNotification()
 	ctx, cancel := p.operationContext(parent)
 	defer cancel()
@@ -87,14 +86,14 @@ func (p *Pool) handleHostCall(job hostCallJob) error {
 		return ctxErr
 	}
 	response := p.callHost(ctx, call)
-	if call.CallID == voidHostCallID {
+	if !reply {
 		return nil
 	}
 	return p.sendHostResponse(ctx, job, call, response)
 }
 
-func (job hostCallJob) callbackContext(callID int64) (context.Context, context.CancelFunc) {
-	if callID != voidHostCallID || job.completedNormally == nil {
+func (job hostCallJob) callbackContext(reply bool) (context.Context, context.CancelFunc) {
+	if reply || job.completedNormally == nil {
 		return job.ctx, func() {}
 	}
 	// Successful pipeline completion cancels the command context, but a

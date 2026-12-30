@@ -556,10 +556,10 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 		return s.serializePSObject(ErrorRecordToPSObject(val), name)
 
 	case objects.ProgressRecord:
-		return s.serializePSObject(ProgressRecordToPSObject(&val), name)
+		return s.serializeProgressRecord(&val, name)
 
 	case *objects.ProgressRecord:
-		return s.serializePSObject(ProgressRecordToPSObject(val), name)
+		return s.serializeProgressRecord(val, name)
 
 	case *objects.SecureString:
 		return s.serializeSecureStringFast(val, name)
@@ -883,28 +883,6 @@ func invocationInfoToPSObject(info *objects.InvocationInfo) *PSObject {
 	}
 	return &PSObject{
 		TypeNames:  []string{"System.Management.Automation.InvocationInfo"},
-		Properties: props,
-	}
-}
-
-// ProgressRecordToPSObject converts a ProgressRecord to a PSObject for serialization.
-func ProgressRecordToPSObject(record *objects.ProgressRecord) *PSObject {
-	props := make(map[string]interface{})
-
-	props["ActivityId"] = safeInt32(record.ActivityID)
-	props["ParentActivityId"] = safeInt32(record.ParentActivityID)
-	props["Activity"] = record.Activity
-	props["StatusDescription"] = record.StatusDescription
-	props[progressCurrentOperation] = record.CurrentOperation
-	props["PercentComplete"] = safeInt32(record.PercentComplete)
-	props["SecondsRemaining"] = safeInt32(record.SecondsRemaining)
-	props["RecordType"] = safeInt32(int(record.RecordType))
-
-	return &PSObject{
-		TypeNames: []string{
-			typeNameProgressRecord,
-			typeNameObject,
-		},
 		Properties: props,
 	}
 }

@@ -1,6 +1,7 @@
 package serialization
 
 import (
+	"encoding/xml"
 	"fmt"
 
 	"github.com/smnsjas/go-psrpcore/objects"
@@ -76,4 +77,55 @@ func progressRecordFields(record *objects.ProgressRecord) ([8]remotingProperty, 
 		}},
 		{progressSecondsRemaining, safeInt32(record.SecondsRemaining)},
 	}, nil
+}
+
+func (d *Deserializer) deserializeProgressRecord(se xml.StartElement) (*PSObject, error) {
+	var record struct {
+		Activity          string  `xml:"AV"`
+		ActivityID        int32   `xml:"AI"`
+		CurrentOperation  *string `xml:"S"`
+		ParentActivityID  int32   `xml:"PI"`
+		PercentComplete   int32   `xml:"PC"`
+		RecordType        string  `xml:"T"`
+		SecondsRemaining  int32   `xml:"SR"`
+		StatusDescription string  `xml:"SD"`
+	}
+	if err := d.dec.DecodeElement(&record, &se); err != nil {
+		return nil, fmt.Errorf("decode progress record: %w", err)
+	}
+	out := &PSObject{
+		TypeNames: []string{typeNameProgressRecord, typeNameObject},
+		Properties: map[string]any{
+			progressActivityID:       record.ActivityID,
+			progressCurrentOperation: nil,
+			progressParentActivityID: record.ParentActivityID,
+			progressPercentComplete:  record.PercentComplete,
+			progressSecondsRemaining: record.SecondsRemaining,
+		},
+	}
+	for _, field := range []struct {
+		name string
+		text *string
+	}{
+		{progressActivity, &record.Activity},
+		{progressStatusDescription, &record.StatusDescription},
+		{progressCurrentOperation, record.CurrentOperation},
+	} {
+		if field.text != nil {
+			decoded, err := decodeCLIXMLString(*field.text)
+			if err != nil {
+				return nil, fmt.Errorf("decode progress record %s: %w", field.name, err)
+			}
+			out.Properties[field.name] = decoded
+		}
+	}
+	switch record.RecordType {
+	case progressTypeProcessing:
+		out.Properties["RecordType"] = int32(0)
+	case progressTypeCompleted:
+		out.Properties["RecordType"] = int32(1)
+	default:
+		return nil, fmt.Errorf("invalid progress record type %q", record.RecordType)
+	}
+	return out, nil
 }

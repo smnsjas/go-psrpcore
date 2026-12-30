@@ -3,7 +3,128 @@ package serialization
 import (
 	"encoding/xml"
 	"fmt"
+	"sort"
+	"sync"
 )
+
+// pool for property key slices to reduce allocations during sorting
+var keySlicePool = sync.Pool{
+	New: func() interface{} {
+		s := make([]string, 0, 16)
+		return &s
+	},
+}
+
+// serializePSObject serializes a PSObject with TypeNames and Properties
+func (s *Serializer) serializePSObject(obj *PSObject, name *string) error {
+	if obj.encodeErr != nil {
+		return obj.encodeErr
+	}
+	// Allocate RefID for this object
+	refID := s.refCounter
+	s.refCounter++
+	s.addObjRef(obj, refID)
+
+	s.startObject(refID, name)
+
+	if err := s.writeTypeNames(obj.TypeNames); err != nil {
+		return err
+	}
+
+	if obj.HasToString() {
+		if err := s.writeStringElement("ToString", nil, obj.ToString); err != nil {
+			return err
+		}
+	}
+
+	// Write the optional wrapped value or collection before the properties.
+	if obj.collectionTag != "" {
+		if err := s.serializeCollection(obj.collectionTag, obj.Value); err != nil {
+			return err
+		}
+	} else if obj.hasValue || obj.Value != nil {
+		if err := s.serializeValue(obj.Value); err != nil {
+			return fmt.Errorf("serialize wrapped value: %w", err)
+		}
+	}
+
+	if len(obj.Properties) > 0 {
+		if err := s.serializeProperties(elemProperties, nil, obj.Properties, nil); err != nil {
+			return err
+		}
+	}
+	if len(obj.Members) > 0 {
+		if err := s.serializeProperties(elemMemberSet, nil, obj.Members, obj.OrderedMemberKeys); err != nil {
+			return err
+		}
+	}
+	s.endElement("Obj")
+	return nil
+}
+
+func (s *Serializer) serializeProperties(tag string, name *string, props map[string]any, order []string) error {
+	s.startElement(tag, name)
+	seen := make(map[string]bool, len(order))
+	for _, key := range order {
+		val, exists := props[key]
+		if !exists || seen[key] {
+			continue
+		}
+		if err := s.serializeProperty(key, val); err != nil {
+			return err
+		}
+		seen[key] = true
+	}
+	keys := keySlicePool.Get().(*[]string)
+	for key := range props {
+		if !seen[key] {
+			*keys = append(*keys, key)
+		}
+	}
+	defer releaseKeys(keys)
+	sort.Strings(*keys)
+	for _, key := range *keys {
+		if err := s.serializeProperty(key, props[key]); err != nil {
+			return err
+		}
+	}
+	s.endElement(tag)
+	return nil
+}
+
+func (s *Serializer) serializeProperty(name string, val any) error {
+	if err := s.serializeValueWithName(val, &name); err != nil {
+		return fmt.Errorf("serialize property %q: %w", name, err)
+	}
+	return nil
+}
+
+func releaseKeys(keys *[]string) {
+	clear(*keys)
+	*keys = (*keys)[:0]
+	keySlicePool.Put(keys)
+}
+
+func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name *string) error {
+	refID := s.refCounter
+	s.refCounter++
+
+	s.startObject(refID, name)
+
+	if err := s.writeTypeNames([]string{val.Type, "System.Enum", "System.ValueType", typeNameObject}); err != nil {
+		return err
+	}
+	if err := s.writeStringElement("ToString", nil, val.ToString); err != nil {
+		return err
+	}
+
+	if err := s.serializeValue(val.Value); err != nil {
+		return err
+	}
+
+	s.buf.WriteString("</Obj>")
+	return nil
+}
 
 type objectReference struct {
 	value      any

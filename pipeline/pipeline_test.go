@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -63,6 +64,62 @@ func (m *mockTransport) SignalPipeline(_ context.Context, id uuid.UUID) error {
 
 func (m *mockTransport) Host() host.Host {
 	return host.NewNullHost()
+}
+
+type blockedSignalTransport struct {
+	mockTransport
+	ack chan struct{}
+}
+
+func (m *blockedSignalTransport) SignalPipeline(ctx context.Context, id uuid.UUID) error {
+	select {
+	case <-m.ack:
+		return m.mockTransport.SignalPipeline(ctx, id)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestUnexpectedMessageDuringStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &blockedSignalTransport{ack: make(chan struct{})}
+		p := NewWithID(transport, uuid.New(), uuid.New())
+		defer p.Cancel()
+		msg := &messages.Message{Type: messages.MessageTypePipelineInput, PipelineID: p.ID()}
+		if err := p.HandleMessage(msg); err != nil || p.State() != StateStopping {
+			t.Fatalf("pending signal: %v, %s", err, p.State())
+		}
+		synctest.Wait()
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+		close(transport.ack)
+		synctest.Wait()
+		if len(transport.signaled) != 1 || p.State() != StateStopped || p.Wait() == nil {
+			t.Fatalf("state=%s, signals=%v", p.State(), transport.signaled)
+		}
+	})
+}
+
+func TestUnexpectedPipelineMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &mockTransport{}
+		p := NewWithID(transport, uuid.New(), uuid.New())
+		defer p.Cancel()
+		msg := &messages.Message{Type: 0x0004FFFF, PipelineID: p.ID()}
+		for range 2 {
+			if err := p.HandleMessage(msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		if p.State() != StateStopped || p.Wait() == nil {
+			t.Fatalf("unexpected message left pipeline in %s without reporting the cause", p.State())
+		}
+		if len(transport.signaled) != 1 || transport.signaled[0] != p.ID() {
+			t.Fatalf("signals = %v, want one for %v", transport.signaled, p.ID())
+		}
+	})
 }
 
 func TestPipeline_Invoke(t *testing.T) {

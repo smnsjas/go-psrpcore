@@ -412,6 +412,70 @@ func TestOpenRejectsInvalidStateIdentity(t *testing.T) {
 	}
 }
 
+func TestPoolUserEvents(t *testing.T) {
+	p := New(newMockTransport(), uuid.New())
+	event := &messages.Message{Destination: messages.DestinationClient, Type: messages.MessageTypeUserEvent, RunspaceID: p.ID()}
+	send := func() {
+		t.Helper()
+		if stop, err := p.dispatchPoolMessage(t.Context(), event); stop || err != nil {
+			t.Fatalf("dispatch: stop=%t err=%v", stop, err)
+		}
+	}
+	events := p.UserEvents()
+	send()
+	if len(events) != 0 {
+		t.Fatal("event delivered before Open")
+	}
+	p.ResumeOpened()
+	for i := 0; i <= cap(events); i++ {
+		send()
+	}
+	if p.UserEvents() != events || len(events) != cap(events) {
+		t.Fatal("missing events or duplicate subscription")
+	}
+	p.cleanup(StateClosed, nil)
+	for got := range events {
+		if got != event {
+			t.Fatal("event was modified")
+		}
+	}
+	send()
+}
+
+func TestUserEventsAfterTermination(t *testing.T) {
+	p := New(newMockTransport(), uuid.New())
+	p.cleanup(StateClosed, nil)
+	select {
+	case _, ok := <-p.UserEvents():
+		if ok {
+			t.Fatal("unexpected event")
+		}
+	default:
+		t.Fatal("subscription remained open")
+	}
+}
+
+func TestPoolTargetedPipelineState(t *testing.T) {
+	p := New(newMockTransport(), uuid.New())
+	p.ResumeOpened()
+	defer p.cleanup(StateClosed, nil)
+	msg := messages.NewPipelineState(p.ID(), uuid.Nil, messages.PipelineStateFailed, nil)
+	if err := p.validateIncomingIdentity(msg); err != nil {
+		t.Fatal(err)
+	}
+	if stop, err := p.dispatchPoolMessage(t.Context(), msg); err != nil || stop || p.State() != StateOpened {
+		t.Fatalf("pool-targeted state: stop=%t err=%v state=%s", stop, err, p.State())
+	}
+	msg.Type = messages.MessageTypePipelineOutput
+	if !errors.Is(p.validateIncomingIdentity(msg), ErrProtocolViolation) {
+		t.Fatal("accepted output without a pipeline ID")
+	}
+	msg.Type, msg.RunspaceID = messages.MessageTypePipelineState, uuid.New()
+	if !errors.Is(p.validateIncomingIdentity(msg), ErrProtocolViolation) {
+		t.Fatal("accepted another pool's state message")
+	}
+}
+
 func TestSessionKeyAcceptsZeroPoolID(t *testing.T) {
 	p := New(newMockTransport(), uuid.New())
 	for _, kind := range []messages.MessageType{messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey} {

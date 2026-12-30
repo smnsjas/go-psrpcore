@@ -125,6 +125,58 @@ func TestFloatText(t *testing.T) {
 	}
 }
 
+func TestVersionValidation(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+	for _, text := range []string{"0.0", "1.02.3", "1.2.3.2147483647"} {
+		data, err := s.SerializeRaw(VersionString(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.SetPreserveTypes(true)
+		if got := decodeFixture(t, d, data); !reflect.DeepEqual(got, []any{VersionString(text)}) {
+			t.Errorf("version %q decoded as %#v", text, got)
+		}
+	}
+	for _, text := range []string{"", "1", "1.", ".1", "1..2", "1.2.3.4.5", "1.-2", "1.a", "1.2147483648"} {
+		if data, err := s.SerializeRaw(VersionString(text)); !errors.Is(err, ErrInvalidCLIXML) || data != nil {
+			t.Errorf("encoded invalid version %q: %s, %v", text, data, err)
+		}
+		for _, preserve := range []bool{false, true} {
+			d.SetPreserveTypes(preserve)
+			if got, err := d.Deserialize([]byte("<Version>" + text + "</Version>")); !errors.Is(err, ErrInvalidCLIXML) || got != nil {
+				t.Errorf("decoded invalid version %q: %v, %v", text, got, err)
+			}
+		}
+	}
+	bad := objects.Version{Major: 1, Minor: -2}
+	for _, v := range []any{bad, &bad} {
+		if data, err := s.SerializeRaw(v); !errors.Is(err, ErrInvalidCLIXML) || data != nil {
+			t.Errorf("encoded invalid %T: %s, %v", v, data, err)
+		}
+	}
+}
+
+func TestMetadataUTF8(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	const invalid = "bad\xff"
+	for _, v := range []any{
+		&PSObject{TypeNames: []string{typeNameObject, invalid}},
+		&TypedList{TypeNames: []string{invalid}},
+		&PSRPEnum{Type: invalid},
+		&PSRPEnum{Type: "System.DayOfWeek", ToString: invalid},
+	} {
+		if data, err := s.SerializeRaw(v); !errors.Is(err, ErrInvalidCLIXML) || data != nil {
+			t.Errorf("encoded malformed metadata for %T: %s, %v", v, data, err)
+		}
+	}
+}
+
 func TestPrimitiveLimits(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

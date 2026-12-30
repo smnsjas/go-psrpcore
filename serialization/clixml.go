@@ -583,13 +583,13 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 		return s.serializePSObject(CommandParameterToPSObject(val), name)
 
 	case VersionString:
-		return s.writeStringElement(elemVersion, name, string(val))
+		return s.serializeVersion(string(val), name)
 
 	case objects.Version:
-		return s.serializeVersionFast(val, name)
+		return s.serializeVersion(val.String(), name)
 
 	case *objects.Version:
-		return s.serializeVersionFast(*val, name)
+		return s.serializeVersion(val.String(), name)
 
 	case *TypedList:
 		return s.serializeTypedList(val, name)
@@ -634,13 +634,16 @@ func (s *Serializer) startObject(refID int, name *string) {
 	s.buf.WriteString(`">`)
 }
 
-func (s *Serializer) writeTypeNames(typeNames []string) {
+func (s *Serializer) writeTypeNames(typeNames []string) error {
 	if len(typeNames) == 0 {
-		return
+		return nil
 	}
 	// CLIXML encoding escapes embedded NULs, making the separator unambiguous.
 	var key strings.Builder
 	for _, name := range typeNames {
+		if !utf8.ValidString(name) {
+			return fmt.Errorf("%w: type name is not valid UTF-8", ErrInvalidCLIXML)
+		}
 		key.WriteString(encodeCLIXMLString(name))
 		key.WriteByte(0)
 	}
@@ -648,7 +651,7 @@ func (s *Serializer) writeTypeNames(typeNames []string) {
 		s.buf.WriteString(`<TNRef RefId="`)
 		s.buf.WriteString(strconv.Itoa(ref))
 		s.buf.WriteString(`"/>`)
-		return
+		return nil
 	}
 	ref := len(s.tnRefs)
 	s.tnRefs[key.String()] = ref
@@ -661,6 +664,7 @@ func (s *Serializer) writeTypeNames(typeNames []string) {
 		s.endElement("T")
 	}
 	s.endElement("TN")
+	return nil
 }
 
 func (s *Serializer) startElement(tag string, name *string) {
@@ -737,8 +741,11 @@ func (s *Serializer) serializeUUIDFast(val uuid.UUID, name *string) error {
 	return s.writePrimitive("G", name, val.String())
 }
 
-func (s *Serializer) serializeVersionFast(val objects.Version, name *string) error {
-	return s.writePrimitive(elemVersion, name, val.String())
+func (s *Serializer) serializeVersion(text string, name *string) error {
+	if err := validateVersion(text); err != nil {
+		return err
+	}
+	return s.writeStringElement(elemVersion, name, text)
 }
 
 func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name *string) error {
@@ -747,14 +754,12 @@ func (s *Serializer) serializePSRPEnumFast(val *PSRPEnum, name *string) error {
 
 	s.startObject(refID, name)
 
-	s.writeTypeNames([]string{val.Type, "System.Enum", "System.ValueType", typeNameObject})
-
-	s.buf.WriteString("<ToString>")
-	encoded := encodeCLIXMLString(val.ToString)
-	if err := xml.EscapeText(&s.buf, []byte(encoded)); err != nil {
-		return fmt.Errorf("escape enum tostring: %w", err)
+	if err := s.writeTypeNames([]string{val.Type, "System.Enum", "System.ValueType", typeNameObject}); err != nil {
+		return err
 	}
-	s.buf.WriteString("</ToString>")
+	if err := s.writeStringElement("ToString", nil, val.ToString); err != nil {
+		return err
+	}
 
 	s.buf.WriteString("<I32>")
 	s.buf.WriteString(strconv.Itoa(int(val.Value)))
@@ -772,7 +777,9 @@ func (s *Serializer) serializeArray(v reflect.Value, name *string) error {
 
 	s.startObject(refID, name)
 
-	s.writeTypeNames([]string{"System.Object[]", "System.Array", typeNameObject})
+	if err := s.writeTypeNames([]string{"System.Object[]", "System.Array", typeNameObject}); err != nil {
+		return err
+	}
 
 	s.buf.WriteString("<LST>")
 
@@ -796,7 +803,9 @@ func (s *Serializer) serializeTypedList(list *TypedList, name *string) error {
 
 	s.startObject(refID, name)
 
-	s.writeTypeNames(list.TypeNames)
+	if err := s.writeTypeNames(list.TypeNames); err != nil {
+		return err
+	}
 
 	s.buf.WriteString("<LST>")
 	for i, item := range list.Items {
@@ -899,7 +908,9 @@ func (s *Serializer) serializePSObject(obj *PSObject, name *string) error {
 
 	s.startObject(refID, name)
 
-	s.writeTypeNames(obj.TypeNames)
+	if err := s.writeTypeNames(obj.TypeNames); err != nil {
+		return err
+	}
 
 	if obj.ToString != "" {
 		if err := s.writeStringElement("ToString", nil, obj.ToString); err != nil {

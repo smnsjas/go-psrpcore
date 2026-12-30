@@ -25,14 +25,16 @@ const (
 	dictValue = "Value"
 )
 
-func (s *Serializer) startHashtable(name *string) {
+func (s *Serializer) startHashtable(name *string) error {
 	s.startObject(s.refCounter, name)
 	s.refCounter++
-	s.writeTypeNames([]string{typeNameHashtable, typeNameObject})
+	return s.writeTypeNames([]string{typeNameHashtable, typeNameObject})
 }
 
 func (s *Serializer) serializeHashtable(m map[string]any, name *string) error {
-	s.startHashtable(name)
+	if err := s.startHashtable(name); err != nil {
+		return err
+	}
 	if err := s.serializeStringMapEntries(m); err != nil {
 		return err
 	}
@@ -53,7 +55,9 @@ func (s *Serializer) serializeGenericMap(m map[any]any, name *string) error {
 }
 
 func (s *Serializer) serializeDictionary(entries Dictionary, name *string) error {
-	s.startHashtable(name)
+	if err := s.startHashtable(name); err != nil {
+		return err
+	}
 	if err := s.serializeDictEntries(entries); err != nil {
 		return err
 	}

@@ -72,7 +72,6 @@ func NewAdapterWithContext(ctx context.Context, transport *Transport, _ uuid.UUI
 		ctx:          ctx,
 		cancel:       cancel,
 		readLoopDone: make(chan struct{}),
-		changed:      make(chan struct{}),
 		ackTimeout:   defaultAckTimeout,
 		inflight:     make(map[controlKey]*controlRequest),
 		commands:     make(map[uuid.UUID]struct{}),
@@ -213,10 +212,20 @@ func (a *Adapter) finishControl(key controlKey, req *controlRequest, err error) 
 	}
 }
 
+// waitChange shares one notification among current waiters. Caller holds mu.
+func (a *Adapter) waitChange() <-chan struct{} {
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
+}
+
 // signalChange broadcasts a receive queue change. Caller holds mu.
 func (a *Adapter) signalChange() {
-	close(a.changed)
-	a.changed = make(chan struct{})
+	if a.changed != nil {
+		close(a.changed)
+		a.changed = nil
+	}
 }
 
 // SetPendingPacketLimit adds a packet-count bound to the receive byte budget.
@@ -240,7 +249,7 @@ func (a *Adapter) enqueue(data []byte) error {
 		}
 		// Keep reading control packets when the queue fills, and apply
 		// backpressure only once another data packet needs queue space.
-		changed := a.changed
+		changed := a.waitChange()
 		a.mu.Unlock()
 		select {
 		case <-changed:
@@ -277,7 +286,7 @@ func (a *Adapter) ReadContext(ctx context.Context, p []byte) (int, error) {
 		if a.readErr != nil {
 			return 0, a.readErr
 		}
-		changed := a.changed
+		changed := a.waitChange()
 		a.mu.Unlock()
 		select {
 		case <-changed:

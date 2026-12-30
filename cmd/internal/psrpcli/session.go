@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +21,8 @@ import (
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
+
+const isWindows = runtime.GOOS == "windows"
 
 // PowerShellPath resolves PWSH_PATH or falls back to searching PATH.
 func PowerShellPath() (string, error) {
@@ -49,7 +53,11 @@ func Open(ctx context.Context, path string, maxRunspaces int, logger *slog.Logge
 func openWithHost(
 	ctx context.Context, path string, maxRunspaces int, logger *slog.Logger, h host.Host,
 ) (*Session, error) {
-	cmd := exec.Command(path, "-SSHServerMode", "-NoLogo", "-NoProfile")
+	mode := "-SSHServerMode"
+	if isWindows && strings.EqualFold(filepath.Base(path), "powershell.exe") {
+		mode = "-ServerMode"
+	}
+	cmd := exec.Command(path, "-NoLogo", "-NoProfile", mode)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create PowerShell stdin pipe: %w", err)
@@ -99,11 +107,10 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) closeProcess() error {
-	readerErr := s.adapter.Close()
-
-	// The SSH server continues reading stdin after CloseAck and treats EOF as
-	// a protocol error. Terminate our disposable child after the close exchange.
+	// PowerShell keeps stdin open after CloseAck. Terminate the disposable
+	// child first so a pending stdout read can finish before we join it.
 	killErr := s.cmd.Process.Kill()
+	readerErr := s.adapter.Close()
 	stdinErr := s.stdin.Close()
 	if errors.Is(stdinErr, os.ErrClosed) {
 		stdinErr = nil
@@ -116,7 +123,7 @@ func (s *Session) closeProcess() error {
 	case exitErr = <-exit:
 		var status *exec.ExitError
 		if killErr == nil && errors.As(exitErr, &status) &&
-			(status.ExitCode() == -1 || (runtime.GOOS == "windows" && status.ExitCode() == 1)) {
+			(status.ExitCode() == -1 || (isWindows && status.ExitCode() == 1)) {
 			exitErr = nil // The process ended from this call's termination.
 		}
 	case <-time.After(5 * time.Second):

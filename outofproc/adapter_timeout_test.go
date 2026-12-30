@@ -11,6 +11,32 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestQueueWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := quietAdapter(t)
+		results := make(chan byte, 2)
+		for range 2 {
+			go func() {
+				var data [1]byte
+				if _, err := a.Read(data[:]); err != nil {
+					t.Error(err)
+				}
+				results <- data[0]
+			}()
+		}
+		synctest.Wait()
+		for _, v := range []byte{1, 2} {
+			if err := a.enqueue([]byte{v}); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if got := <-results; got != v {
+				t.Fatalf("read %d, want %d", got, v)
+			}
+		}
+	})
+}
+
 func quietAdapter(t *testing.T) (*Adapter, *Transport) {
 	t.Helper()
 	r, w := io.Pipe()

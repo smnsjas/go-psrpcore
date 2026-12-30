@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 )
@@ -67,6 +68,18 @@ func (m *Message) Encode() ([]byte, error) {
 // reuse data immediately. Destination and message type are preserved as sent.
 // Session-specific identity and routing checks belong to the receiver.
 func Decode(data []byte) (*Message, error) {
+	m, err := DecodeView(data)
+	if err != nil {
+		return nil, err
+	}
+	m.Data = bytes.Clone(m.Data)
+	return m, nil
+}
+
+// DecodeView reads a complete message whose payload shares storage with data.
+// Keep data unchanged while the message is in use. Use [Decode] if the input
+// buffer will be reused or returned to a pool.
+func DecodeView(data []byte) (*Message, error) {
 	if len(data) < HeaderSize {
 		return nil, fmt.Errorf("%w: got %d bytes, need at least %d", ErrMessageTooShort, len(data), HeaderSize)
 	}
@@ -78,7 +91,7 @@ func Decode(data []byte) (*Message, error) {
 	copyGUID(m.RunspaceID[:], data[8:24])
 	copyGUID(m.PipelineID[:], data[24:HeaderSize])
 	if len(data) > HeaderSize {
-		m.Data = bytes.Clone(data[HeaderSize:])
+		m.Data = slices.Clip(data[HeaderSize:])
 	}
 	return m, nil
 }

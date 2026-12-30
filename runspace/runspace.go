@@ -1808,7 +1808,9 @@ func readMessage(reader io.Reader, assembler *fragments.Assembler) (*messages.Me
 			return nil, fmt.Errorf("assemble fragment: %w", err)
 		}
 		if complete {
-			msg, err := messages.Decode(msgData)
+			// Add owns the reassembled bytes independently of the released
+			// fragment. The message can retain them without another copy.
+			msg, err := messages.DecodeView(msgData)
 			if err != nil {
 				return nil, fmt.Errorf("decode message: %w", err)
 			}

@@ -2,8 +2,37 @@ package fragments
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
+
+func TestFragmentHeaderInvariants(t *testing.T) {
+	for _, f := range []Fragment{
+		{Start: true, End: true},
+		{ObjectID: 1, FragmentID: 1, Start: true},
+		{ObjectID: 1, End: true},
+	} {
+		if _, err := f.Encode(); !errors.Is(err, ErrInvalidFragment) {
+			t.Errorf("encoded invalid header %+v: %v", f, err)
+		}
+	}
+	// MS-PSRP 2.2.4 reserves the upper six bits. Writers clear them and
+	// receivers must ignore them.
+	f := Fragment{ObjectID: 1, Start: true, End: true}
+	wire, err := f.Encode()
+	if err != nil || wire[16] != FlagStart|FlagEnd {
+		t.Fatalf("encoding flags: %v, %v", wire, err)
+	}
+	wire[16] |= 0xfc
+	got, err := Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Release()
+	if !got.Start || !got.End {
+		t.Fatal("reserved bits changed start or end flags")
+	}
+}
 
 func TestFragmentEncodeDecode(t *testing.T) {
 	tests := []struct {

@@ -26,6 +26,22 @@ type URI string
 // VersionString preserves the wire type of a .NET Version.
 type VersionString string
 
+// PowerShell versions have two to four nonnegative Int32 components.
+func validateVersion(text string) error {
+	count := 0
+	for part := range strings.SplitSeq(text, ".") {
+		count++
+		n, err := strconv.ParseInt(strings.TrimSpace(part), 10, 32)
+		if err != nil || n < 0 || count > 4 {
+			return fmt.Errorf("%w: invalid version component %d", ErrInvalidCLIXML, count)
+		}
+	}
+	if count < 2 {
+		return fmt.Errorf("%w: version requires major and minor components", ErrInvalidCLIXML)
+	}
+	return nil
+}
+
 // XMLDocument is the serialized text of a .NET XML document.
 type XMLDocument string
 
@@ -287,6 +303,9 @@ func (d *Deserializer) deserializePrimitive(se xml.StartElement) (any, error) {
 	case elemVersion:
 		value, err := d.readEscapedString(se)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateVersion(value); err != nil {
 			return nil, err
 		}
 		if d.preserveTypes {

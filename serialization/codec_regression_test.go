@@ -70,6 +70,40 @@ func TestPowerShellPrimitiveFixture(t *testing.T) {
 	}
 }
 
+func TestTimeSpanCalendarUnits(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+
+	// Windows PowerShell and PowerShell 7 convert whole years before months.
+	const year = "P365D"
+	for input, want := range map[string]string{
+		"P0M":        "PT0S",
+		"P1Y":        year,
+		"-P1M":       "-P30D",
+		"P11M":       "P330D",
+		"P12M":       year,
+		"P13M":       "P395D",
+		"P1Y12M":     "P730D",
+		"P1Y1M1DT1S": "P396DT1S",
+		"P1MT1M":     "P30DT1M",
+	} {
+		values := decodeFixture(t, d, []byte("<TS>"+input+"</TS>"))
+		if got := values[0].(TimeSpan).String(); got != want {
+			t.Errorf("TimeSpan %q = %q, want %q", input, got, want)
+		}
+	}
+	for _, input := range []string{
+		"P", "-P", "P1YT", "P1M2Y", "P1M1M", "P1Y2", "P1Y10675199D",
+		"P1Y10674834DT2H48M5.4775808S",
+		"P9999999999999999999Y", "P9999999999999999999M", "P30000Y", "P360000M",
+	} {
+		if _, err := d.Deserialize([]byte("<TS>" + input + "</TS>")); err == nil {
+			t.Errorf("accepted invalid or overflowing duration %q", input)
+		}
+	}
+}
+
 func TestScalarContent(t *testing.T) {
 	t.Parallel()
 	d := NewDeserializerWithEncryption(&mockEncryptor{})

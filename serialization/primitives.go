@@ -1,6 +1,7 @@
 package serialization
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/xml"
 	"fmt"
@@ -63,16 +64,17 @@ const (
 	ticksPerMinute  = 60 * ticksPerSecond
 	ticksPerHour    = 60 * ticksPerMinute
 	ticksPerDay     = 24 * ticksPerHour
+	dayTimePattern  = `(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+)(?:\.([0-9]+))?S)?)?$`
 	dateTimeLayout  = "2006-01-02T15:04:05.999999999"
 	maxDecimalValue = "79228162514264337593543950335"
 	maxZoneOffset   = int(14 * time.Hour / time.Second)
 )
 
 var (
-	decimalPattern  = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$`)
-	durationPattern = regexp.MustCompile(`^(-)?P(?:([0-9]+)D)?` +
-		`(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+)(?:\.([0-9]+))?S)?)?$`)
-	dateTimePattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}` +
+	decimalPattern          = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$`)
+	durationPattern         = regexp.MustCompile(`^(-)?P` + dayTimePattern)
+	calendarDurationPattern = regexp.MustCompile(`^(-)?P(?:([0-9]+)Y)?(?:([0-9]+)M)?` + dayTimePattern)
+	dateTimePattern         = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}` +
 		`(?:\.[0-9]{1,7}0*)?(Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])?$`)
 )
 
@@ -93,8 +95,11 @@ func validateDecimal(s string) error {
 
 func parseTimeSpan(s string) (TimeSpan, error) {
 	parts := durationPattern.FindStringSubmatch(s)
-	if parts == nil || (parts[2] == "" && parts[3] == "" && parts[4] == "" && parts[5] == "") ||
-		strings.HasSuffix(s, "T") {
+	if parts == nil {
+		// PowerShell emits only days and time. Avoid extra captures on that path.
+		parts = calendarDurationPattern.FindStringSubmatch(s)
+	}
+	if parts == nil || s == "P" || s == "-P" || strings.HasSuffix(s, "T") {
 		return 0, fmt.Errorf("invalid TimeSpan %q", s)
 	}
 
@@ -122,6 +127,15 @@ func parseTimeSpan(s string) (TimeSpan, error) {
 
 func timeSpanTicks(parts []string, limit uint64) (uint64, error) {
 	var ticks uint64
+	// The calendar pattern adds year and month fields before days and time.
+	if len(parts) == 7 {
+		days, err := calendarDays(parts[0], parts[1])
+		if err != nil || days > limit/ticksPerDay {
+			return 0, fmt.Errorf("exceeds the representable range")
+		}
+		ticks = days * ticksPerDay
+		parts = parts[2:]
+	}
 	for i, unit := range []uint64{ticksPerDay, ticksPerHour, ticksPerMinute, ticksPerSecond} {
 		part := parts[i]
 		if part == "" {
@@ -146,6 +160,21 @@ func timeSpanTicks(parts []string, limit uint64) (uint64, error) {
 		ticks += tickFraction
 	}
 	return ticks, nil
+}
+
+// calendarDays follows .NET XmlConvert.ToTimeSpan. Each complete year is
+// 365 days and each remaining month is 30 days. Parsing 32-bit components
+// keeps the calculation within uint64 even for values too large for TimeSpan.
+func calendarDays(years, months string) (uint64, error) {
+	y, err := strconv.ParseUint(cmp.Or(years, "0"), 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	m, err := strconv.ParseUint(cmp.Or(months, "0"), 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return (y+m/12)*365 + (m%12)*30, nil
 }
 
 // String formats the duration in the day and time subset of XML Schema duration.

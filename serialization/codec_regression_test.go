@@ -70,6 +70,35 @@ func TestPowerShellPrimitiveFixture(t *testing.T) {
 	}
 }
 
+func TestScalarContent(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializerWithEncryption(&mockEncryptor{})
+	defer d.Close()
+
+	for _, input := range []string{
+		"<I32>1<S>2</S>3</I32>",
+		"<Objs><S>valid</S><S>left<Nil/>right</S></Objs>",
+		"<Version>1.<I32>2</I32>3</Version>",
+		"<Obj><TN RefId='0'><T>System.<S/>String</T></TN></Obj>",
+		"<Obj><ToString><S>text</S></ToString></Obj>",
+		"<SS>YQ<Nil/>==</SS>",
+	} {
+		if got, err := d.Deserialize([]byte(input)); !errors.Is(err, ErrInvalidCLIXML) || got != nil {
+			t.Errorf("Deserialize(%q) = %v, %v, want invalid CLIXML", input, got, err)
+		}
+	}
+	if got, err := d.Deserialize([]byte("<S>truncated")); err == nil || got != nil {
+		t.Errorf("truncated scalar = %v, %v", got, err)
+	}
+
+	// XML can split text across tokens, including in the middle of a CLIXML escape.
+	const input = "<S/><S> &amp;<![CDATA[<x>]]>_x00<!--split-->0A_ </S><I32>1<![CDATA[2]]>3</I32>"
+	want := []any{"", " &<x>\n ", int32(123)}
+	if got := decodeFixture(t, d, []byte(input)); !reflect.DeepEqual(got, want) {
+		t.Errorf("split scalar text = %#v, want %#v", got, want)
+	}
+}
+
 func TestPrimitiveLimits(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

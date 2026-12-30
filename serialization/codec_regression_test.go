@@ -298,6 +298,59 @@ func TestPowerShellCollectionFixture(t *testing.T) {
 	}
 }
 
+func TestGenericMapOrder(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	// A generic map sorts by Go type and then by the formatted key, even
+	// for numbers. Keys with identical display text can have different types.
+	entries := Dictionary{
+		{false, "flag"},
+		{int32(10), "ten"},
+		{int32(2), "two"},
+		{VersionString("1.2"), "version"},
+		{"1.2", "string"},
+		{uint64(2), "unsigned"},
+	}
+	m := make(map[any]any, len(entries))
+	for _, entry := range entries {
+		m[entry.Key] = entry.Value
+	}
+	want, err := s.SerializeRaw(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		got, err := s.SerializeRaw(m)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("generic map order: %s, %v", got, err)
+		}
+	}
+	var nilKey *PSObject
+	m[nilKey] = nil
+	if _, err := s.SerializeRaw(m); !errors.Is(err, ErrInvalidCLIXML) {
+		t.Errorf("typed nil key: %v", err)
+	}
+}
+
+func TestGenericMapEqualSortKeys(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	const label = "same display text"
+	a, b := &PSObject{ToString: label}, &PSObject{ToString: label}
+	data, err := s.SerializeRaw(map[any]any{a: 1, b: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDeserializer()
+	defer d.Close()
+	items := decodeFixture(t, d, data)[0].(Dictionary)
+	if len(items) != 2 || items[0].Key == items[1].Key || items[0].Value == items[1].Value {
+		t.Fatalf("lost entries with equal display text: %#v", items)
+	}
+}
+
 func TestStringKeyFidelityAndDictionaryCollisions(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

@@ -41,9 +41,9 @@ func (d *Deserializer) deserializeSecureString(se xml.StartElement) (*objects.Se
 	if d.decryptor == nil {
 		return nil, ErrNoSessionKey
 	}
-	var text string
-	if err := d.dec.DecodeElement(&text, &se); err != nil {
-		return nil, fmt.Errorf("decode secure string: %w", err)
+	text, err := d.readScalarText(se)
+	if err != nil {
+		return nil, err
 	}
 	data, err := base64.StdEncoding.DecodeString(text)
 	if err != nil {

@@ -248,10 +248,30 @@ func decodeUnsigned[T uint8 | uint16 | uint32 | uint64 | Char](text string, bits
 	return T(val), err
 }
 
+// readScalarText joins XML text and CDATA without silently dropping child
+// elements as DecodeElement into a string would.
+func (d *Deserializer) readScalarText(se xml.StartElement) (string, error) {
+	var text strings.Builder
+	for {
+		tok, err := d.dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("decode <%s>: %w", se.Name.Local, err)
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			text.Write(t)
+		case xml.StartElement:
+			return "", fmt.Errorf("%w: unexpected child element in <%s>", ErrInvalidCLIXML, se.Name.Local)
+		case xml.EndElement:
+			return text.String(), nil
+		}
+	}
+}
+
 func (d *Deserializer) readEscapedString(se xml.StartElement) (string, error) {
-	var text string
-	if err := d.dec.DecodeElement(&text, &se); err != nil {
-		return "", fmt.Errorf("decode <%s>: %w", se.Name.Local, err)
+	text, err := d.readScalarText(se)
+	if err != nil {
+		return "", err
 	}
 	decoded, err := decodeCLIXMLString(text)
 	if err != nil {
@@ -275,9 +295,9 @@ func (d *Deserializer) deserializePrimitive(se xml.StartElement) (any, error) {
 		}
 		return value, nil
 	}
-	var text string
-	if err := d.dec.DecodeElement(&text, &se); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", tag, err)
+	text, err := d.readScalarText(se)
+	if err != nil {
+		return nil, err
 	}
 	val, err := decodePrimitive(tag, text)
 	if err != nil {
@@ -318,10 +338,10 @@ func decodePrimitive(tag, text string) (any, error) {
 	case "B":
 		return decodeBoolean(text)
 	case "Sg":
-		val, err := strconv.ParseFloat(text, 32)
+		val, err := decodeFloat(text, 32)
 		return float32(val), err
 	case "Db":
-		return strconv.ParseFloat(text, 64)
+		return decodeFloat(text, 64)
 	case "D":
 		return Decimal(text), validateDecimal(text)
 	case "BA":
@@ -340,6 +360,14 @@ func decodePrimitive(tag, text string) (any, error) {
 	default:
 		return decodeInteger(tag, text)
 	}
+}
+
+func decodeFloat(text string, bits int) (float64, error) {
+	// ParseFloat also accepts Go hexadecimal literals and digit separators.
+	if strings.ContainsAny(text, "xX_") {
+		return 0, fmt.Errorf("%w: invalid floating-point literal", ErrInvalidCLIXML)
+	}
+	return strconv.ParseFloat(text, bits)
 }
 
 func decodeBoolean(text string) (bool, error) {

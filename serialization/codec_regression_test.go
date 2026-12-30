@@ -70,6 +70,61 @@ func TestPowerShellPrimitiveFixture(t *testing.T) {
 	}
 }
 
+func TestScalarContent(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializerWithEncryption(&mockEncryptor{})
+	defer d.Close()
+
+	for _, input := range []string{
+		"<I32>1<S>2</S>3</I32>",
+		"<Objs><S>valid</S><S>left<Nil/>right</S></Objs>",
+		"<Version>1.<I32>2</I32>3</Version>",
+		"<Obj><TN RefId='0'><T>System.<S/>String</T></TN></Obj>",
+		"<Obj><ToString><S>text</S></ToString></Obj>",
+		"<SS>YQ<Nil/>==</SS>",
+	} {
+		if got, err := d.Deserialize([]byte(input)); !errors.Is(err, ErrInvalidCLIXML) || got != nil {
+			t.Errorf("Deserialize(%q) = %v, %v, want invalid CLIXML", input, got, err)
+		}
+	}
+	if got, err := d.Deserialize([]byte("<S>truncated")); err == nil || got != nil {
+		t.Errorf("truncated scalar = %v, %v", got, err)
+	}
+
+	// XML can split text across tokens, including in the middle of a CLIXML escape.
+	const input = "<S/><S> &amp;<![CDATA[<x>]]>_x00<!--split-->0A_ </S><I32>1<![CDATA[2]]>3</I32>"
+	want := []any{"", " &<x>\n ", int32(123)}
+	if got := decodeFixture(t, d, []byte(input)); !reflect.DeepEqual(got, want) {
+		t.Errorf("split scalar text = %#v, want %#v", got, want)
+	}
+}
+
+func TestFloatText(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+
+	// Go accepts hexadecimal floats and digit separators that PowerShell rejects.
+	for _, input := range []string{
+		"<Db>0x1p2</Db>", "<Sg>-0X1.8P+1</Sg>",
+		"<Db>1_000</Db>", "<Sg>1e1_0</Sg>",
+	} {
+		if got, err := d.Deserialize([]byte(input)); err == nil || got != nil {
+			t.Errorf("Deserialize(%q) = %v, %v, want an error", input, got, err)
+		}
+	}
+
+	const input = "<Sg>+.5</Sg><Db>-1.25E+2</Db><Sg>-INF</Sg><Db>INF</Db><Db>NaN</Db>"
+	got := decodeFixture(t, d, []byte(input))
+	want := []any{float32(0.5), -125.0, float32(math.Inf(-1)), math.Inf(1)}
+	if len(got) != len(want)+1 || !reflect.DeepEqual(got[:len(want)], want) {
+		t.Fatalf("decoded floats = %#v", got)
+	}
+	if last, ok := got[len(want)].(float64); !ok || !math.IsNaN(last) {
+		t.Errorf("expected NaN, got %v", got[len(want)])
+	}
+}
+
 func TestPrimitiveLimits(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()

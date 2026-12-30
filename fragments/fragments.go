@@ -102,9 +102,12 @@ type Fragment struct {
 // Encode serializes the fragment to bytes.
 // All multi-byte fields use big-endian per MS-PSRP Section 2.2.4.
 func (f *Fragment) Encode() ([]byte, error) {
+	if !f.validSequence() {
+		return nil, ErrInvalidFragment
+	}
 	if len(f.Data) > MaxBlobSize {
-		return nil, fmt.Errorf("fragment data too large: %d bytes exceeds maximum of %d",
-			len(f.Data), MaxBlobSize)
+		return nil, fmt.Errorf("%w: fragment data too large: %d bytes exceeds maximum of %d",
+			ErrInvalidFragment, len(f.Data), MaxBlobSize)
 	}
 
 	buf := make([]byte, HeaderSize+len(f.Data))
@@ -401,9 +404,14 @@ func (a *Assembler) Add(f *Fragment) (complete bool, data []byte, err error) {
 	return true, result, nil
 }
 
+// MS-PSRP 2.2.4 numbers objects from one and fragments from zero.
+func (f *Fragment) validSequence() bool {
+	return f.ObjectID != 0 && f.Start == (f.FragmentID == 0)
+}
+
 // validateFragment checks sequence numbers and aggregate limits before any allocation.
 func (a *Assembler) validateFragment(f *Fragment, pm *pendingMessage) error {
-	if f.ObjectID == 0 || f.Start != (f.FragmentID == 0) || len(f.Data) > MaxBlobSize {
+	if !f.validSequence() || len(f.Data) > MaxBlobSize {
 		return ErrInvalidFragment
 	}
 

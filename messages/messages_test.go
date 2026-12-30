@@ -13,6 +13,24 @@ import (
 
 const disconnectedStateName = "Disconnected"
 
+func TestDecodeViewPayload(t *testing.T) {
+	if _, err := DecodeView(make([]byte, HeaderSize-1)); !errors.Is(err, ErrMessageTooShort) {
+		t.Fatalf("short header: %v", err)
+	}
+	wire := make([]byte, HeaderSize+1, HeaderSize+2)
+	m, err := DecodeView(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Data) != 1 || cap(m.Data) != 1 || &m.Data[0] != &wire[HeaderSize] {
+		t.Fatal("payload must share only the message's payload bytes")
+	}
+	empty, err := DecodeView(wire[:HeaderSize])
+	if err != nil || empty.Data != nil {
+		t.Fatalf("empty message: %v, %v", empty, err)
+	}
+}
+
 func TestMessageEncodeDecodeRoundTrip(t *testing.T) {
 	tests := []struct {
 		name string

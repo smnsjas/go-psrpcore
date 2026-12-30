@@ -615,14 +615,14 @@ func TestErrorRecordSerialization(t *testing.T) {
 	}
 
 	// Verify FullyQualifiedErrorId
-	if obj.Properties["FullyQualifiedErrorId"] != errRec.FullyQualifiedErrorID {
-		t.Errorf("FullyQualifiedErrorID: got %v, want %v", obj.Properties["FullyQualifiedErrorId"], errRec.FullyQualifiedErrorID)
+	if got := obj.Members["FullyQualifiedErrorId"]; got != errRec.FullyQualifiedErrorID {
+		t.Errorf("FullyQualifiedErrorID: got %v, want %v", got, errRec.FullyQualifiedErrorID)
 	}
 
 	// Verify Exception
-	exception, ok := obj.Properties["Exception"].(*PSObject)
+	exception, ok := obj.Members["Exception"].(*PSObject)
 	if !ok {
-		t.Fatalf("expected Exception to be *PSObject, got %T", obj.Properties["Exception"])
+		t.Fatalf("expected Exception to be *PSObject, got %T", obj.Members["Exception"])
 	}
 	if exception.Properties["Message"] != errRec.Exception.Message {
 		t.Errorf("Exception.Message: got %v, want %v", exception.Properties["Message"], errRec.Exception.Message)

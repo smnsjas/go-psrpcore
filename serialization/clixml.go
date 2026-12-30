@@ -15,6 +15,7 @@ const (
 const (
 	typeNameHashtable      = "System.Collections.Hashtable"
 	typeNameObject         = "System.Object"
+	typeNameArray          = "System.Array"
 	typeNameProgressRecord = "System.Management.Automation.ProgressRecord"
 )
 

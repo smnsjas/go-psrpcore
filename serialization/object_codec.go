@@ -15,6 +15,29 @@ var keySlicePool = sync.Pool{
 	},
 }
 
+// serializeRecord writes the fixed member sequence shared by stream records.
+func (s *Serializer) serializeRecord(name *string, types []string, message string, fields []remotingProperty) error {
+	s.startObject(s.refCounter, name)
+	s.refCounter++
+	if err := s.writeTypeNames(types); err != nil {
+		return err
+	}
+	if message != "" {
+		if err := s.writeStringElement("ToString", nil, message); err != nil {
+			return err
+		}
+	}
+	s.startElement(elemMemberSet, nil)
+	for _, field := range fields {
+		if err := s.serializeProperty(field.name, field.value); err != nil {
+			return err
+		}
+	}
+	s.endElement(elemMemberSet)
+	s.endElement("Obj")
+	return nil
+}
+
 // serializePSObject serializes a PSObject with TypeNames and Properties
 func (s *Serializer) serializePSObject(obj *PSObject, name *string) error {
 	if obj.encodeErr != nil {

@@ -37,17 +37,7 @@ func (s *Serializer) serializeProgressRecord(record *objects.ProgressRecord, nam
 	if err != nil {
 		return err
 	}
-	s.startObject(s.refCounter, name)
-	s.refCounter++
-	s.startElement(elemMemberSet, nil)
-	for _, field := range fields {
-		if err := s.serializeProperty(field.name, field.value); err != nil {
-			return err
-		}
-	}
-	s.endElement(elemMemberSet)
-	s.endElement("Obj")
-	return nil
+	return s.serializeRecord(name, nil, "", fields[:])
 }
 
 func progressRecordFields(record *objects.ProgressRecord) ([8]remotingProperty, error) {

@@ -46,6 +46,7 @@ type Adapter struct {
 	mu           sync.Mutex
 	pending      [][]byte
 	pendingBytes int
+	packetLimit  int
 	readOffset   int
 	changed      chan struct{}
 	readErr      error
@@ -218,11 +219,20 @@ func (a *Adapter) signalChange() {
 	a.changed = make(chan struct{})
 }
 
+// SetPendingPacketLimit adds a packet-count bound to the receive byte budget.
+// Zero disables the additional bound. The byte budget always applies.
+func (a *Adapter) SetPendingPacketLimit(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.packetLimit = max(0, n)
+	a.signalChange()
+}
+
 func (a *Adapter) enqueue(data []byte) error {
 	cost := cap(data) + pendingPacketCost
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for a.pendingBytes+cost > maxPendingBytes {
+	for a.pendingBytes+cost > maxPendingBytes || (a.packetLimit > 0 && len(a.pending) >= a.packetLimit) {
 		if a.closing {
 			// Closing the session abandons output that cannot be delivered
 			// within the queue budget. Keep the receiver moving toward CloseAck.

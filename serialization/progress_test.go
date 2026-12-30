@@ -1,13 +1,58 @@
 package serialization
 
 import (
+	"bytes"
+	"reflect"
 	"testing"
 
 	"github.com/smnsjas/go-psrpcore/objects"
 )
 
+// The fixtures are raw Write-Progress messages captured from PowerShell 7.6.9,
+// with the UTF-8 BOM and the space before "/>" removed.
+func TestProgressRecordWire(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+
+	record := objects.ProgressRecord{
+		ActivityID:        7,
+		ParentActivityID:  2,
+		Activity:          "Copy & verify",
+		StatusDescription: "Step <1>",
+		CurrentOperation:  "file _x0041_",
+		PercentComplete:   54,
+		SecondsRemaining:  9,
+		RecordType:        objects.ProgressRecordTypeProcessing,
+	}
+	check := func(input any, fixture string) {
+		t.Helper()
+		got, err := s.SerializeRaw(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.TrimSpace(readPowerShellFixture(t, fixture))
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s:\n got %s\nwant %s", fixture, got, want)
+		}
+	}
+	const processing = "pwsh-progress-processing.xml"
+	check(record, processing)
+	check(ProgressRecordToPSObject(&record), processing)
+
+	record.RecordType = objects.ProgressRecordTypeCompleted
+	record.StatusDescription = "Done"
+	record.CurrentOperation = ""
+	record.PercentComplete = -1
+	record.SecondsRemaining = -1
+	const completed = "pwsh-progress-completed.xml"
+	check(&record, completed)
+	check(ProgressRecordToPSObject(&record), completed)
+}
+
 func TestProgressRecordRoundTrip(t *testing.T) {
-	original := &objects.ProgressRecord{
+	t.Parallel()
+	record := &objects.ProgressRecord{
 		ActivityID:        10,
 		ParentActivityID:  5,
 		Activity:          "Deploying application",
@@ -17,95 +62,90 @@ func TestProgressRecordRoundTrip(t *testing.T) {
 		SecondsRemaining:  180,
 		RecordType:        objects.ProgressRecordTypeProcessing,
 	}
-
-	serializer := NewSerializer()
-	data, err := serializer.Serialize(original)
+	s := NewSerializer()
+	defer s.Close()
+	data, err := s.Serialize(record)
 	if err != nil {
-		t.Fatalf("serialization failed: %v", err)
+		t.Fatal(err)
 	}
-
-	deserializer := NewDeserializer()
-	results, err := deserializer.Deserialize(data)
-	if err != nil {
-		t.Fatalf("deserialization failed: %v", err)
+	d := NewDeserializer()
+	defer d.Close()
+	values := decodeFixture(t, d, data)
+	if len(values) != 1 {
+		t.Fatalf("got %d records, want 1", len(values))
 	}
-
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-
-	psObj, ok := results[0].(*PSObject)
+	obj, ok := values[0].(*PSObject)
 	if !ok {
-		t.Fatalf("expected PSObject, got %T", results[0])
+		t.Fatalf("got %T, want *PSObject", values[0])
 	}
-
-	// Verify TypeNames
-	if len(psObj.TypeNames) < 1 || psObj.TypeNames[0] != typeNameProgressRecord {
-		t.Errorf("expected TypeName 'System.Management.Automation.ProgressRecord', got %v", psObj.TypeNames)
+	kind, ok := obj.Members["Type"].(*PSObject)
+	if !ok || kind.Value != int32(0) || kind.ToString != "Processing" {
+		t.Fatalf("unexpected progress type: %#v", obj.Members["Type"])
 	}
-
-	// Verify all properties were serialized correctly
-	tests := []struct {
-		field    string
-		expected interface{}
-	}{
-		{"ActivityId", int32(10)},
-		{"ParentActivityId", int32(5)},
-		{"Activity", original.Activity},
-		{"StatusDescription", original.StatusDescription},
-		{"CurrentOperation", original.CurrentOperation},
-		{"PercentComplete", int32(40)},
-		{"SecondsRemaining", int32(180)},
-		{"RecordType", int32(0)}, // Processing
+	want := map[string]any{
+		"ActivityId":        int32(10),
+		"ParentActivityId":  int32(5),
+		"Activity":          record.Activity,
+		"StatusDescription": record.StatusDescription,
+		"CurrentOperation":  record.CurrentOperation,
+		"PercentComplete":   int32(40),
+		"SecondsRemaining":  int32(180),
+		"Type":              kind,
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.field, func(t *testing.T) {
-			got, ok := psObj.Properties[tt.field]
-			if !ok {
-				t.Fatalf("property %q not found in serialized object", tt.field)
-			}
-			if got != tt.expected {
-				t.Errorf("property %q = %v (%T), want %v (%T)", tt.field, got, got, tt.expected, tt.expected)
-			}
-		})
+	if !reflect.DeepEqual(obj.Members, want) {
+		t.Errorf("members = %#v, want %#v", obj.Members, want)
 	}
 }
 
 func TestProgressRecordToPSObject(t *testing.T) {
+	t.Parallel()
 	record := &objects.ProgressRecord{
-		ActivityID:        1,
-		ParentActivityID:  0,
-		Activity:          "Test",
-		StatusDescription: "Testing",
-		CurrentOperation:  "Running tests",
-		PercentComplete:   75,
-		SecondsRemaining:  10,
-		RecordType:        objects.ProgressRecordTypeCompleted,
+		ActivityID: 8, Activity: "Empty", StatusDescription: "OK",
+		ParentActivityID: -1, PercentComplete: -1, SecondsRemaining: -1,
 	}
+	obj := ProgressRecordToPSObject(record)
+	if got, ok := obj.Members[progressCurrentOperation]; !ok || got != nil {
+		t.Fatalf("unset operation = %#v, present = %t, want Nil", got, ok)
+	}
+	// Write-Progress -CurrentOperation '' distinguishes an empty string from Nil.
+	obj.Members[progressCurrentOperation] = ""
+	s := NewSerializer()
+	defer s.Close()
+	data, err := s.SerializeRaw(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte(`<S N="CurrentOperation"></S>`)) {
+		t.Errorf("explicit empty operation: %s", data)
+	}
+}
 
-	psObj := ProgressRecordToPSObject(record)
+func TestInvalidProgressRecordType(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	for _, kind := range []objects.ProgressRecordType{-1, 2} {
+		record := objects.ProgressRecord{RecordType: kind}
+		for _, input := range []any{record, ProgressRecordToPSObject(&record)} {
+			if data, err := s.SerializeRaw(input); err == nil || data != nil {
+				t.Errorf("%T with record type %d: got %s, %v, want error", input, kind, data, err)
+			}
+		}
+	}
+}
 
-	if psObj == nil {
-		t.Fatal("ProgressRecordToPSObject returned nil")
+func BenchmarkSerializeProgressRecord(b *testing.B) {
+	record := &objects.ProgressRecord{
+		ActivityID: 7, ParentActivityID: 2, Activity: "Copy and verify",
+		StatusDescription: "Step one", CurrentOperation: "file",
+		PercentComplete: 54, SecondsRemaining: 9,
 	}
-
-	// Verify TypeNames
-	if len(psObj.TypeNames) != 2 {
-		t.Errorf("expected 2 TypeNames, got %d", len(psObj.TypeNames))
-	}
-	if psObj.TypeNames[0] != typeNameProgressRecord {
-		t.Errorf("expected first TypeName to be ProgressRecord, got %q", psObj.TypeNames[0])
-	}
-
-	// Verify properties
-	if psObj.Properties["ActivityId"] != int32(1) {
-		t.Errorf("ActivityId = %v, want 1", psObj.Properties["ActivityId"])
-	}
-	if psObj.Properties["Activity"] != record.Activity {
-		t.Errorf("Activity = %v, want 'Test'", psObj.Properties["Activity"])
-	}
-	if psObj.Properties["RecordType"] != int32(1) { // Completed
-		t.Errorf("RecordType = %v, want 1 (Completed)", psObj.Properties["RecordType"])
+	s := NewSerializer()
+	defer s.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := s.SerializeRaw(record); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

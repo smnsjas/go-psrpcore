@@ -42,15 +42,14 @@ func (dt UnspecifiedDateTime) String() string { return dt.Format(dateTimeLayout)
 type TimeSpan int64
 
 const (
-	timeSpanTick             = 100 * time.Nanosecond
-	ticksPerSecond           = uint64(time.Second / timeSpanTick)
-	ticksPerMinute           = 60 * ticksPerSecond
-	ticksPerHour             = 60 * ticksPerMinute
-	ticksPerDay              = 24 * ticksPerHour
-	dateTimeLayout           = "2006-01-02T15:04:05.999999999"
-	maxDecimalValue          = "79228162514264337593543950335"
-	maxZoneOffset            = int(14 * time.Hour / time.Second)
-	progressCurrentOperation = "CurrentOperation"
+	timeSpanTick    = 100 * time.Nanosecond
+	ticksPerSecond  = uint64(time.Second / timeSpanTick)
+	ticksPerMinute  = 60 * ticksPerSecond
+	ticksPerHour    = 60 * ticksPerMinute
+	ticksPerDay     = 24 * ticksPerHour
+	dateTimeLayout  = "2006-01-02T15:04:05.999999999"
+	maxDecimalValue = "79228162514264337593543950335"
+	maxZoneOffset   = int(14 * time.Hour / time.Second)
 )
 
 var (
@@ -423,19 +422,19 @@ func (d *Deserializer) deserializeProgressRecord(se xml.StartElement) (*PSObject
 	out := &PSObject{
 		TypeNames: []string{typeNameProgressRecord, typeNameObject},
 		Properties: map[string]any{
-			"ActivityId":             record.ActivityID,
+			progressActivityID:       record.ActivityID,
 			progressCurrentOperation: nil,
-			"ParentActivityId":       record.ParentActivityID,
-			"PercentComplete":        record.PercentComplete,
-			"SecondsRemaining":       record.SecondsRemaining,
+			progressParentActivityID: record.ParentActivityID,
+			progressPercentComplete:  record.PercentComplete,
+			progressSecondsRemaining: record.SecondsRemaining,
 		},
 	}
 	for _, field := range []struct {
 		name string
 		text *string
 	}{
-		{"Activity", &record.Activity},
-		{"StatusDescription", &record.StatusDescription},
+		{progressActivity, &record.Activity},
+		{progressStatusDescription, &record.StatusDescription},
 		{progressCurrentOperation, record.CurrentOperation},
 	} {
 		if field.text != nil {
@@ -447,9 +446,9 @@ func (d *Deserializer) deserializeProgressRecord(se xml.StartElement) (*PSObject
 		}
 	}
 	switch record.RecordType {
-	case "Processing":
+	case progressTypeProcessing:
 		out.Properties["RecordType"] = int32(0)
-	case "Completed":
+	case progressTypeCompleted:
 		out.Properties["RecordType"] = int32(1)
 	default:
 		return nil, fmt.Errorf("invalid progress record type %q", record.RecordType)

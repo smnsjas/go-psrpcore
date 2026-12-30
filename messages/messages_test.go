@@ -426,11 +426,13 @@ func TestRunspacePoolStates(t *testing.T) {
 		{"BeforeOpen", RunspacePoolStateBeforeOpen, 0},
 		{"Opening", RunspacePoolStateOpening, 1},
 		{"Opened", RunspacePoolStateOpened, 2},
-		{"Closing", RunspacePoolStateClosing, 3},
-		{"Closed", RunspacePoolStateClosed, 4},
+		{"Closed", RunspacePoolStateClosed, 3},
+		{"Closing", RunspacePoolStateClosing, 4},
 		{"Broken", RunspacePoolStateBroken, 5},
-		{disconnectedStateName, RunspacePoolStateDisconnected, 6},
-		{"Connecting", RunspacePoolStateConnecting, 7},
+		{"NegotiationSent", RunspacePoolStateNegotiationSent, 6},
+		{"NegotiationSucceeded", RunspacePoolStateNegotiationSucceeded, 7},
+		{"Connecting", RunspacePoolStateConnecting, 8},
+		{disconnectedStateName, RunspacePoolStateDisconnected, 9},
 	}
 
 	for _, s := range states {

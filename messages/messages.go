@@ -334,19 +334,22 @@ func NewConnectRunspacePool(runspaceID uuid.UUID, data []byte) *Message {
 	}
 }
 
-// RunspacePoolState represents the state of a runspace pool.
+// RunspacePoolState is the wire value of RunspaceState (MS-PSRP 2.2.3.4).
+// Values after Broken differ from the PowerShell SDK's local pool states.
 type RunspacePoolState int32
 
 // RunspacePoolState constants represent the state of a runspace pool.
 const (
-	RunspacePoolStateBeforeOpen   RunspacePoolState = 0
-	RunspacePoolStateOpening      RunspacePoolState = 1
-	RunspacePoolStateOpened       RunspacePoolState = 2
-	RunspacePoolStateClosing      RunspacePoolState = 3
-	RunspacePoolStateClosed       RunspacePoolState = 4
-	RunspacePoolStateBroken       RunspacePoolState = 5
-	RunspacePoolStateDisconnected RunspacePoolState = 6
-	RunspacePoolStateConnecting   RunspacePoolState = 7
+	RunspacePoolStateBeforeOpen           RunspacePoolState = 0
+	RunspacePoolStateOpening              RunspacePoolState = 1
+	RunspacePoolStateOpened               RunspacePoolState = 2
+	RunspacePoolStateClosed               RunspacePoolState = 3
+	RunspacePoolStateClosing              RunspacePoolState = 4
+	RunspacePoolStateBroken               RunspacePoolState = 5
+	RunspacePoolStateNegotiationSent      RunspacePoolState = 6
+	RunspacePoolStateNegotiationSucceeded RunspacePoolState = 7
+	RunspacePoolStateConnecting           RunspacePoolState = 8
+	RunspacePoolStateDisconnected         RunspacePoolState = 9
 )
 
 // NewRunspacePoolStateMessage creates a RUNSPACEPOOL_STATE message.

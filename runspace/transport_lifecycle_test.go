@@ -197,14 +197,23 @@ func TestPoolClosedNoticePrecedesAcknowledgment(t *testing.T) {
 		tr := &remoteCloseTransport{newMockTransport(), make(chan uuid.UUID), make(chan error, 1)}
 		pool := New(tr, uuid.New())
 		pool.ResumeOpened()
-		msg := messages.NewRunspacePoolStateMessage(pool.ID(), messages.RunspacePoolStateClosed, []byte(`<I32>4</I32>`))
-		if err := tr.queueMessage(msg); err != nil {
-			t.Fatal(err)
-		}
 		closed := make(chan error, 1)
 		go func() { closed <- pool.Close(t.Context()) }()
 		<-tr.started
-		// Deliver the PSRP state before releasing the transport acknowledgement.
+		// Feed the wire values independently of the Go constants (MS-PSRP 2.2.3.4).
+		msg := &messages.Message{
+			Destination: messages.DestinationClient,
+			Type:        messages.MessageTypeRunspacePoolState,
+			RunspaceID:  pool.ID(),
+			Data:        []byte(`<Obj RefId="0"><MS><I32 N="RunspaceState">4</I32></MS></Obj>`),
+		}
+		if stop, err := pool.dispatchPoolMessage(pool.ctx, msg); err != nil || stop {
+			t.Fatalf("Closing stopped dispatch: stop=%v err=%v", stop, err)
+		}
+		msg.Data = []byte(`<Obj RefId="0"><MS><I32 N="RunspaceState">3</I32></MS></Obj>`)
+		if err := tr.queueMessage(msg); err != nil {
+			t.Fatal(err)
+		}
 		pool.dispatchLoop(pool.ctx)
 		synctest.Wait()
 		select {

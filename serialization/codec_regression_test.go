@@ -15,6 +15,41 @@ import (
 //go:embed testdata/pwsh-*.xml
 var powerShellFixtures embed.FS
 
+func TestHostDefaultData(t *testing.T) {
+	s := NewSerializer()
+	defer s.Close()
+	settings := objects.Console{
+		ForegroundColor: 7, CursorSize: 25, CursorPosition: objects.Coordinates{X: 4, Y: 9},
+		WindowSize: objects.Size{Width: 80, Height: 30}, WindowTitle: "A&B",
+	}
+	info := &objects.HostInfo{HostDefaultData: settings.DefaultData()}
+	data, err := s.SerializeRaw(HostInfoToPSObject(info))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte(`<I32 N="Key">`)) != 10 {
+		t.Fatalf("expected ten numeric keys in %s", data)
+	}
+	for _, part := range []string{
+		`<S N="T">System.ConsoleColor</S><I32 N="V">7</I32>`,
+		`<I32 N="x">4</I32><I32 N="y">9</I32>`,
+		`<I32 N="width">80</I32><I32 N="height">30</I32>`,
+		`<S N="V">A&amp;B</S>`,
+	} {
+		if !bytes.Contains(data, []byte(part)) {
+			t.Errorf("missing %s in %s", part, data)
+		}
+	}
+	info.HostDefaultData.Data["CursorSize"] = int32(101)
+	if _, err := s.SerializeRaw(HostInfoToPSObject(info)); err == nil {
+		t.Error("accepted cursor size above 100%")
+	}
+	delete(info.HostDefaultData.Data, "CursorSize")
+	if _, err := s.SerializeRaw(HostInfoToPSObject(info)); err == nil {
+		t.Error("accepted incomplete host defaults")
+	}
+}
+
 func readPowerShellFixture(t *testing.T, name string) []byte {
 	t.Helper()
 	data, err := powerShellFixtures.ReadFile("testdata/" + name)

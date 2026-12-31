@@ -60,6 +60,34 @@ func (*fixtureUI) PromptForChoice(_, _ string, choices []host.ChoiceDescription,
 	return 0, nil
 }
 
+func (*fixtureUI) Console() objects.Console {
+	return objects.Console{
+		ForegroundColor: 7, BackgroundColor: 1, CursorSize: 25,
+		CursorPosition: objects.Coordinates{X: 3, Y: 4}, WindowPosition: objects.Coordinates{X: 1, Y: 2},
+		BufferSize: objects.Size{Width: 140, Height: 500}, WindowSize: objects.Size{Width: 120, Height: 35},
+		MaxWindowSize: objects.Size{Width: 130, Height: 45}, MaxPhysicalWindowSize: objects.Size{Width: 175, Height: 50},
+		WindowTitle: "PSRP fixture",
+	}
+}
+
+func (*fixtureUI) KeyAvailable() (bool, error) { return true, nil }
+func (*fixtureUI) FlushInputBuffer() error     { return nil }
+func (*fixtureUI) ReadKey(ctx context.Context, options int32) (host.KeyInfo, error) {
+	if options != 6 {
+		return host.KeyInfo{}, errors.New("unexpected read options")
+	}
+	return host.KeyInfo{VirtualKeyCode: 65, Character: 'a', KeyDown: true}, ctx.Err()
+}
+
+func (*fixtureUI) PromptForChoiceMultipleSelection(
+	_, _ string, choices []host.ChoiceDescription, defaults []int32,
+) ([]int32, error) {
+	if len(choices) != 2 || len(defaults) != 2 || defaults[0] != 0 || defaults[1] != 1 {
+		return nil, errors.New("missing choices or defaults")
+	}
+	return []int32{1, 0}, nil
+}
+
 func TestPowerShellHostInterop(t *testing.T) {
 	path, err := PowerShellPath()
 	if err != nil {
@@ -71,6 +99,18 @@ func TestPowerShellHostInterop(t *testing.T) {
 	}{
 		{"prompt", `$d=[System.Management.Automation.Host.FieldDescription]::new('Value'); $d.Label='Label'; $d.HelpMessage='Help'; $Host.UI.Prompt('cap','msg',[System.Management.Automation.Host.FieldDescription[]]@($d)).Value -eq 'observed'`, false},
 		{"choice", `$c=[System.Management.Automation.Host.ChoiceDescription]::new('Label','Help'); $Host.UI.PromptForChoice('cap','msg',[System.Management.Automation.Host.ChoiceDescription[]]@($c),0) -eq 0`, false},
+		{"console", `$r = $Host.UI.RawUI
+			[bool]($r.ForegroundColor -eq 7 -and $r.BackgroundColor -eq 1 -and
+			$r.CursorPosition.X -eq 3 -and $r.WindowPosition.Y -eq 2 -and $r.CursorSize -eq 25 -and
+			$r.BufferSize.Height -eq 500 -and $r.WindowSize.Width -eq 120 -and
+			$r.MaxWindowSize.Height -eq 45 -and $r.MaxPhysicalWindowSize.Width -eq 175 -and
+			$r.WindowTitle -eq 'PSRP fixture')`, false},
+		{"keyboard", `$r = $Host.UI.RawUI
+			$k = $r.ReadKey('NoEcho,IncludeKeyDown')
+			$k.KeyDown -and $k.VirtualKeyCode -eq 65 -and $k.Character -ceq 'a' -and $k.ControlKeyState -eq 0`, false},
+		{"multiple", `$choices = [System.Management.Automation.Host.ChoiceDescription[]]@('A','B')
+			$selected = $Host.UI.PromptForChoice('cap','msg',$choices,[int[]]@(0,1))
+			($selected -join ',') -eq '1,0'`, false},
 		{"read", `$Host.UI.ReadLine() -eq 'local input'`, false},
 		{"exception", `try { $null = $Host.UI.ReadLine(); $false } catch { $true }`, true},
 		{"credential", `$c = $Host.UI.PromptForCredential('fixture','test','',''); $c.UserName -eq 'example' -and $c.Password.Length -eq 12`, false},

@@ -2,7 +2,7 @@
 package host
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"strings"
 
@@ -76,8 +76,8 @@ const (
 	MethodIDGetKeyAvailable          MethodID = 45 // Check if key is available
 	MethodIDReadKey                  MethodID = 46 // Read a key press
 	MethodIDFlushInputBuffer         MethodID = 47 // Flush input buffer
-	MethodIDSetBufferContents1       MethodID = 48 // Set buffer contents (single rectangle)
-	MethodIDSetBufferContents2       MethodID = 49 // Set buffer contents (with coordinates)
+	MethodIDSetBufferContents1       MethodID = 48 // SetBufferContents overload 1
+	MethodIDSetBufferContents2       MethodID = 49 // SetBufferContents overload 2
 	MethodIDGetBufferContents        MethodID = 50 // Get buffer contents
 	MethodIDScrollBufferContents     MethodID = 51 // Scroll buffer contents
 )
@@ -192,6 +192,10 @@ func (call *RemoteHostCall) RequiresResponse() bool {
 }
 
 func requiresResponse(callID int64, m MethodID) bool {
+	return callID != -100 && m.returnsValue()
+}
+
+func (m MethodID) returnsValue() bool {
 	switch m {
 	case MethodIDSetShouldExit, MethodIDEnterNestedPrompt, MethodIDExitNestedPrompt,
 		MethodIDNotifyBeginApplication, MethodIDNotifyEndApplication,
@@ -205,7 +209,7 @@ func requiresResponse(callID int64, m MethodID) bool {
 		MethodIDPushRunspace, MethodIDPopRunspace:
 		return false
 	}
-	return callID != -100
+	return true
 }
 
 // RemoteHostResponse represents a host callback response to the server.
@@ -231,9 +235,14 @@ func NewCallbackHandler(host Host) *CallbackHandler {
 }
 
 // HandleCall processes a RemoteHostCall and returns a RemoteHostResponse.
-//
-//nolint:gocyclo // Method dispatch - inherent complexity from MS-PSRP spec
 func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
+	return h.HandleCallContext(context.Background(), call)
+}
+
+// HandleCallContext forwards cancellation to blocking host operations.
+//
+//nolint:gocyclo // Dispatch by MS-PSRP method ID.
+func (h *CallbackHandler) HandleCallContext(ctx context.Context, call *RemoteHostCall) *RemoteHostResponse {
 	response := &RemoteHostResponse{
 		MethodID:        call.MethodID,
 		CallID:          call.CallID,
@@ -254,18 +263,9 @@ func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
 		response.ReturnValue, err = h.handleGetCurrentCulture(call)
 	case MethodIDGetCurrentUICulture:
 		response.ReturnValue, err = h.handleGetCurrentUICulture(call)
-	case MethodIDSetShouldExit:
-		err = h.handleSetShouldExit(call)
-	case MethodIDEnterNestedPrompt:
-		err = h.handleEnterNestedPrompt(call)
-	case MethodIDExitNestedPrompt:
-		err = h.handleExitNestedPrompt(call)
-
-	// Application notification methods (9-10)
-	case MethodIDNotifyBeginApplication:
-		err = h.handleNotifyBeginApplication(call)
-	case MethodIDNotifyEndApplication:
-		err = h.handleNotifyEndApplication(call)
+	case MethodIDSetShouldExit, MethodIDEnterNestedPrompt, MethodIDExitNestedPrompt,
+		MethodIDNotifyBeginApplication, MethodIDNotifyEndApplication:
+		err = h.notify(call)
 
 	// PSHostUserInterface methods (11-26)
 	case MethodIDReadLine:
@@ -274,14 +274,12 @@ func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
 		response.ReturnValue, err = h.handleReadLineAsSecureString(call)
 	case MethodIDWrite1:
 		err = h.handleWrite1(call)
-	case MethodIDWrite2:
-		err = h.handleWrite2(call)
+	case MethodIDWrite2, MethodIDWriteLine3:
+		err = h.writeColor(call)
 	case MethodIDWriteLine1:
 		err = h.handleWriteLine1(call)
 	case MethodIDWriteLine2:
 		err = h.handleWriteLine2(call)
-	case MethodIDWriteLine3:
-		err = h.handleWriteLine3(call)
 	case MethodIDWriteErrorLine:
 		err = h.handleWriteErrorLine(call)
 	case MethodIDWriteDebugLine:
@@ -298,52 +296,17 @@ func (h *CallbackHandler) HandleCall(call *RemoteHostCall) *RemoteHostResponse {
 		response.ReturnValue, err = h.handlePromptForCredential1(call)
 	case MethodIDPromptForCredential2:
 		response.ReturnValue, err = h.handlePromptForCredential2(call)
-	case MethodIDPromptForChoice:
+	case MethodIDPromptForChoice, MethodIDPromptForChoiceMultipleSelection:
 		response.ReturnValue, err = h.handlePromptForChoice(call)
 
-	// RawUI methods (27-51) - Return unsupported for now
-	case MethodIDGetForegroundColor,
-		MethodIDSetForegroundColor,
-		MethodIDGetBackgroundColor,
-		MethodIDSetBackgroundColor,
-		MethodIDGetCursorPosition,
-		MethodIDSetCursorPosition,
-		MethodIDGetWindowPosition,
-		MethodIDSetWindowPosition,
-		MethodIDGetCursorSize,
-		MethodIDSetCursorSize,
-		MethodIDGetBufferSize,
-		MethodIDSetBufferSize,
-		MethodIDGetWindowSize,
-		MethodIDSetWindowSize,
-		MethodIDGetWindowTitle,
-		MethodIDSetWindowTitle,
-		MethodIDGetMaxWindowSize,
-		MethodIDGetMaxPhysicalWindowSize,
-		MethodIDGetKeyAvailable,
-		MethodIDReadKey,
-		MethodIDFlushInputBuffer,
-		MethodIDSetBufferContents1,
-		MethodIDSetBufferContents2,
-		MethodIDGetBufferContents,
-		MethodIDScrollBufferContents:
-		err = fmt.Errorf("RawUI method %s not implemented", call.MethodID)
-
-	// Runspace methods (52-55) - Return unsupported for now
-	case MethodIDPushRunspace,
-		MethodIDPopRunspace,
-		MethodIDGetIsRunspacePushed,
-		MethodIDGetRunspace:
-		err = fmt.Errorf("runspace method %s not implemented", call.MethodID)
-
-	// Additional methods (56)
-	case MethodIDPromptForChoiceMultipleSelection:
-		// HostUI exposes only single selection. An empty success would silently
-		// accept a choice the user never made.
-		err = errors.ErrUnsupported
-
+	case MethodIDPushRunspace, MethodIDPopRunspace, MethodIDGetIsRunspacePushed, MethodIDGetRunspace:
+		response.ReturnValue, err = h.interactiveSession(call)
 	default:
-		err = fmt.Errorf("unsupported host method ID: %d", call.MethodID)
+		if call.MethodID >= MethodIDGetForegroundColor && call.MethodID <= MethodIDScrollBufferContents {
+			response.ReturnValue, err = h.rawCall(ctx, call)
+		} else {
+			err = fmt.Errorf("unsupported host method ID: %d", call.MethodID)
+		}
 	}
 
 	if err != nil {
@@ -534,53 +497,6 @@ func (h *CallbackHandler) handleGetCurrentUICulture(_ *RemoteHostCall) (interfac
 	return h.host.GetCurrentUICulture(), nil
 }
 
-// handleSetShouldExit processes SetShouldExit method calls.
-// Parameters: [0] int32 (exit code)
-// Returns: none
-func (h *CallbackHandler) handleSetShouldExit(_ *RemoteHostCall) error {
-	// This is a signal to the host that PowerShell wants to exit
-	// We don't implement this in the basic host, but advanced hosts could handle it
-	return nil
-}
-
-// handleEnterNestedPrompt processes EnterNestedPrompt method calls.
-// Parameters: none
-// Returns: none
-func (h *CallbackHandler) handleEnterNestedPrompt(_ *RemoteHostCall) error {
-	// Nested prompts are for interactive debugging scenarios
-	// Not implemented in basic host
-	return fmt.Errorf("EnterNestedPrompt not supported")
-}
-
-// handleExitNestedPrompt processes ExitNestedPrompt method calls.
-// Parameters: none
-// Returns: none
-func (h *CallbackHandler) handleExitNestedPrompt(_ *RemoteHostCall) error {
-	// Nested prompts are for interactive debugging scenarios
-	// Not implemented in basic host
-	return fmt.Errorf("ExitNestedPrompt not supported")
-}
-
-// ========== Application Notification Handlers (9-10) ==========
-
-// handleNotifyBeginApplication processes NotifyBeginApplication method calls.
-// Parameters: none
-// Returns: none
-func (h *CallbackHandler) handleNotifyBeginApplication(_ *RemoteHostCall) error {
-	// Notification that an external application is starting
-	// Most hosts can ignore this
-	return nil
-}
-
-// handleNotifyEndApplication processes NotifyEndApplication method calls.
-// Parameters: none
-// Returns: none
-func (h *CallbackHandler) handleNotifyEndApplication(_ *RemoteHostCall) error {
-	// Notification that an external application has ended
-	// Most hosts can ignore this
-	return nil
-}
-
 // ========== PSHostUserInterface Method Handlers (11-26) ==========
 
 // handleReadLine processes ReadLine method calls.
@@ -620,25 +536,6 @@ func (h *CallbackHandler) handleWrite1(call *RemoteHostCall) error {
 	return nil
 }
 
-// handleWrite2 processes Write2 method calls.
-// Parameters: [0] ConsoleColor (foreground), [1] ConsoleColor (background), [2] string (value)
-// Returns: none
-func (h *CallbackHandler) handleWrite2(call *RemoteHostCall) error {
-	if len(call.MethodParameters) < 3 {
-		return fmt.Errorf("Write2 requires 3 parameters, got %d", len(call.MethodParameters))
-	}
-	// For now, we ignore the color parameters and just write the text
-	// A more advanced implementation could handle console colors
-	text, ok := call.MethodParameters[2].(string)
-	if !ok {
-		return fmt.Errorf("Write2 text parameter must be string, got %T", call.MethodParameters[2])
-	}
-	if h.host != nil && h.host.UI() != nil {
-		h.host.UI().Write(text)
-	}
-	return nil
-}
-
 // handleWriteLine1 processes WriteLine1 method calls.
 // Parameters: none
 // Returns: none
@@ -661,24 +558,6 @@ func (h *CallbackHandler) handleWriteLine2(call *RemoteHostCall) error {
 	text, ok := call.MethodParameters[0].(string)
 	if !ok {
 		return fmt.Errorf("WriteLine2 parameter must be string, got %T", call.MethodParameters[0])
-	}
-	if h.host != nil && h.host.UI() != nil {
-		h.host.UI().WriteLine(text)
-	}
-	return nil
-}
-
-// handleWriteLine3 processes WriteLine3 method calls.
-// Parameters: [0] ConsoleColor (foreground), [1] ConsoleColor (background), [2] string (value)
-// Returns: none
-func (h *CallbackHandler) handleWriteLine3(call *RemoteHostCall) error {
-	if len(call.MethodParameters) < 3 {
-		return fmt.Errorf("WriteLine3 requires 3 parameters, got %d", len(call.MethodParameters))
-	}
-	// For now, we ignore the color parameters and just write the text
-	text, ok := call.MethodParameters[2].(string)
-	if !ok {
-		return fmt.Errorf("WriteLine3 text parameter must be string, got %T", call.MethodParameters[2])
 	}
 	if h.host != nil && h.host.UI() != nil {
 		h.host.UI().WriteLine(text)
@@ -939,6 +818,10 @@ func (h *CallbackHandler) handlePromptForChoice(call *RemoteHostCall) (interface
 	choices, err := convertToChoiceDescriptions(call.MethodParameters[2])
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert choice descriptions: %w", err)
+	}
+
+	if call.MethodID == MethodIDPromptForChoiceMultipleSelection {
+		return h.multipleChoice(caption, message, choices, call.MethodParameters[3])
 	}
 
 	var defaultChoice int

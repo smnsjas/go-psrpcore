@@ -835,7 +835,7 @@ func TestCallbackHandler_HandlePromptForCredential2(t *testing.T) {
 	}
 }
 
-func TestCallbackHandler_RawUIMethodsNotImplemented(t *testing.T) {
+func TestCallbackHandler_HostWithoutRawUI(t *testing.T) {
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 
@@ -852,7 +852,7 @@ func TestCallbackHandler_RawUIMethodsNotImplemented(t *testing.T) {
 	}
 }
 
-func TestCallbackHandler_RunspaceMethodsNotImplemented(t *testing.T) {
+func TestCallbackHandler_HostWithoutInteractiveSession(t *testing.T) {
 	host := newMockHost()
 	handler := NewCallbackHandler(host)
 

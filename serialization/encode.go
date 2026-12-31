@@ -360,6 +360,16 @@ func (s *Serializer) serializeValueWithName(v interface{}, name *string) error {
 	case *objects.ScriptBlock:
 		return s.writeStringElement(elemScriptBlock, name, val.Text)
 
+	case objects.Coordinates:
+		return s.serializePSObject(remotingProperties(
+			remotingProperty{"x", val.X}, remotingProperty{"y", val.Y},
+		), name)
+
+	case objects.Size:
+		return s.serializePSObject(remotingProperties(
+			remotingProperty{"width", val.Width}, remotingProperty{"height", val.Height},
+		), name)
+
 	case *objects.PowerShell:
 		return s.serializePSObject(PowerShellToPSObject(val), name)
 

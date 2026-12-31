@@ -1,0 +1,161 @@
+package host
+
+import (
+	"context"
+	"reflect"
+	"testing"
+
+	"github.com/smnsjas/go-psrpcore/objects"
+	"github.com/smnsjas/go-psrpcore/serialization"
+)
+
+// No test operation touches a real terminal or exits the test process.
+type interactiveHost struct {
+	*NullHost
+	ui       HostUI
+	events   []string
+	code     int32
+	runspace any
+}
+
+func (h *interactiveHost) UI() HostUI { return h.ui }
+func (h *interactiveHost) EnterNestedPrompt() error {
+	h.events = append(h.events, "enter")
+	return nil
+}
+func (h *interactiveHost) ExitNestedPrompt() error {
+	h.events = append(h.events, "exit")
+	return nil
+}
+func (h *interactiveHost) SetShouldExit(code int32)        { h.code = code }
+func (h *interactiveHost) NotifyBeginApplication()         { h.events = append(h.events, "begin") }
+func (h *interactiveHost) NotifyEndApplication()           { h.events = append(h.events, "end") }
+func (h *interactiveHost) PushRunspace(v any) error        { h.runspace = v; return nil }
+func (h *interactiveHost) PopRunspace() error              { h.runspace = nil; return nil }
+func (h *interactiveHost) IsRunspacePushed() (bool, error) { return h.runspace != nil, nil }
+func (h *interactiveHost) GetRunspace() (any, error)       { return h.runspace, nil }
+
+func TestOptionalHostCalls(t *testing.T) {
+	h := &interactiveHost{NullHost: NewNullHost(), ui: &consoleUI{}}
+	handler := NewCallbackHandler(h)
+	runspace := &serialization.PSObject{Members: map[string]any{"Name": "remote"}}
+	for _, tc := range []struct {
+		method MethodID
+		args   []any
+		want   any
+	}{
+		{MethodIDNotifyBeginApplication, nil, nil},
+		{MethodIDEnterNestedPrompt, nil, nil},
+		{MethodIDPushRunspace, []any{runspace}, nil},
+		{MethodIDGetIsRunspacePushed, nil, true},
+		{MethodIDGetRunspace, nil, runspace},
+		{MethodIDPopRunspace, nil, nil},
+		{MethodIDGetIsRunspacePushed, nil, false},
+		{MethodIDExitNestedPrompt, nil, nil},
+		{MethodIDNotifyEndApplication, nil, nil},
+		{MethodIDSetShouldExit, []any{int32(42)}, nil},
+	} {
+		call := &RemoteHostCall{CallID: 41, MethodID: tc.method, MethodParameters: tc.args}
+		got := handler.HandleCall(call)
+		if got.ExceptionRaised || got.ReturnValue != tc.want || call.RequiresResponse() != (tc.want != nil) {
+			t.Fatalf("%s response = %+v, want %v", tc.method, got, tc.want)
+		}
+	}
+	if h.code != 42 || !reflect.DeepEqual(h.events, []string{"begin", "enter", "exit", "end"}) {
+		t.Fatalf("exit code = %d, events = %v", h.code, h.events)
+	}
+}
+
+type consoleUI struct {
+	NullHostUI
+	console    objects.Console
+	flushed    bool
+	colored    string
+	cells      CellArray
+	area, clip Rectangle
+	fill       BufferCell
+	origin     objects.Coordinates
+}
+
+func (ui *consoleUI) Console() objects.Console         { return ui.console }
+func (ui *consoleUI) SetForegroundColor(v int32) error { ui.console.ForegroundColor = v; return nil }
+func (ui *consoleUI) SetBackgroundColor(v int32) error { ui.console.BackgroundColor = v; return nil }
+func (ui *consoleUI) SetCursorSize(v int32) error      { ui.console.CursorSize = v; return nil }
+func (ui *consoleUI) SetWindowTitle(v string) error    { ui.console.WindowTitle = v; return nil }
+func (ui *consoleUI) SetCursorPosition(v objects.Coordinates) error {
+	ui.console.CursorPosition = v
+	return nil
+}
+func (ui *consoleUI) SetWindowPosition(v objects.Coordinates) error {
+	ui.console.WindowPosition = v
+	return nil
+}
+func (ui *consoleUI) SetBufferSize(v objects.Size) error                 { ui.console.BufferSize = v; return nil }
+func (ui *consoleUI) SetWindowSize(v objects.Size) error                 { ui.console.WindowSize = v; return nil }
+func (ui *consoleUI) KeyAvailable() (bool, error)                        { return !ui.flushed, nil }
+func (ui *consoleUI) FlushInputBuffer() error                            { ui.flushed = true; return nil }
+func (*consoleUI) ReadKey(ctx context.Context, _ int32) (KeyInfo, error) { return KeyInfo{}, ctx.Err() }
+func (ui *consoleUI) WriteColor(fg, bg int32, text string, newline bool) {
+	if fg == 5 && bg == 1 && newline {
+		ui.colored = text
+	}
+}
+
+// Pass every request through the wire codec, including geometry arguments.
+func invokeConsole(t *testing.T, ui *consoleUI, method MethodID, args ...any) any {
+	t.Helper()
+	data, err := EncodeRemoteHostCall(&RemoteHostCall{CallID: 9, MethodID: method, MethodParameters: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call, err := DecodeRemoteHostCall(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &interactiveHost{NullHost: NewNullHost(), ui: ui}
+	got := NewCallbackHandler(h).HandleCallContext(t.Context(), call)
+	if got.ExceptionRaised {
+		t.Fatalf("%s: %v", method, got.ReturnValue)
+	}
+	return got.ReturnValue
+}
+
+func TestConsoleProperties(t *testing.T) {
+	ui := &consoleUI{}
+	for _, tc := range []struct {
+		get, set MethodID
+		value    any
+	}{
+		{MethodIDGetForegroundColor, MethodIDSetForegroundColor, int32(5)},
+		{MethodIDGetBackgroundColor, MethodIDSetBackgroundColor, int32(1)},
+		{MethodIDGetCursorSize, MethodIDSetCursorSize, int32(25)},
+		{MethodIDGetWindowTitle, MethodIDSetWindowTitle, "Title"},
+		{MethodIDGetCursorPosition, MethodIDSetCursorPosition, objects.Coordinates{X: 2, Y: 4}},
+		{MethodIDGetWindowPosition, MethodIDSetWindowPosition, objects.Coordinates{X: 7, Y: 3}},
+		{MethodIDGetWindowSize, MethodIDSetWindowSize, objects.Size{Width: 100, Height: 30}},
+		{MethodIDGetBufferSize, MethodIDSetBufferSize, objects.Size{Width: 160, Height: 90}},
+	} {
+		invokeConsole(t, ui, tc.set, tc.value)
+		if got := invokeConsole(t, ui, tc.get); got != tc.value {
+			t.Errorf("%s returned %v, want %v", tc.get, got, tc.value)
+		}
+	}
+	invokeConsole(t, ui, MethodIDWriteLine3, int32(5), int32(1), "colored")
+	if ui.colored != "colored" {
+		t.Error("colored line lost its attributes")
+	}
+	if invokeConsole(t, ui, MethodIDGetKeyAvailable) != true {
+		t.Fatal("key unavailable before flush")
+	}
+	invokeConsole(t, ui, MethodIDFlushInputBuffer)
+	if invokeConsole(t, ui, MethodIDGetKeyAvailable) != false {
+		t.Fatal("key available after flush")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h := NewCallbackHandler(&interactiveHost{NullHost: NewNullHost(), ui: ui})
+	reply := h.HandleCallContext(ctx, &RemoteHostCall{MethodID: MethodIDReadKey, MethodParameters: []any{int32(6)}})
+	if !reply.ExceptionRaised {
+		t.Error("canceled ReadKey succeeded")
+	}
+}

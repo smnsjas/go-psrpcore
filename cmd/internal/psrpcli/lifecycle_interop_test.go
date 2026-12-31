@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/smnsjas/go-psrpcore/objects"
-
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/serialization"
 )

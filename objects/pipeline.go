@@ -80,13 +80,20 @@ func (p *PowerShell) AddParameter(name string, value any) {
 
 // ParameterMetadata represents metadata for a command parameter.
 type ParameterMetadata struct {
-	Name string
-	Type string // e.g., "System.String"
+	Name            string
+	Type            string // e.g., "System.String"
+	Aliases         []string
+	SwitchParameter bool
+	IsDynamic       bool
 }
 
 // CommandMetadata represents metadata for a discovered command.
 type CommandMetadata struct {
-	Name        string
-	CommandType int // 1=Alias, 2=Function, 4=Filter, 8=Cmdlet
-	Parameters  map[string]ParameterMetadata
+	Name                string
+	CommandType         int // 1=Alias, 2=Function, 4=Filter, 8=Cmdlet
+	Namespace           string
+	ResolvedCommandName string
+	HelpURI             *string // nil when the command has no documentation URI.
+	OutputTypes         []string
+	Parameters          map[string]ParameterMetadata
 }

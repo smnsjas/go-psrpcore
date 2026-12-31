@@ -234,27 +234,12 @@ func (p *Pipeline) SkipInvokeSend() {
 
 // CreateMessage serializes the command definition for an external transport.
 func (p *Pipeline) CreateMessage() (*messages.Message, error) {
-	var clientHost host.Host
-	var hasUI bool
-	if p.transport != nil {
-		clientHost = p.transport.Host()
-		if _, noop := clientHost.(*host.NullHost); noop {
-			clientHost = nil
-		}
-		hasUI = clientHost != nil && clientHost.UI() != nil
-	}
 	serializer := serialization.NewSerializerWithEncryption(p.EncryptionProvider())
 	defer serializer.Close()
 
 	p.mu.RLock()
-	definition := *p.powerShell
-	if clientHost != nil && definition.HostInfo != nil {
-		info := *definition.HostInfo
-		info.IsHostNull = false
-		info.IsHostUINull = !hasUI
-		definition.HostInfo = &info
-	}
-	cmdData, err := serializer.SerializeRaw(&definition)
+	// The default pipeline inherits the host already sent in INIT_RUNSPACEPOOL.
+	cmdData, err := serializer.SerializeRaw(p.powerShell)
 	p.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("serialize command: %w", err)
@@ -745,13 +730,13 @@ func (p *Pipeline) handleState(data []byte) {
 		return
 	}
 
-	// Try to extract PipelineState value - it may be a simple int32 or a complex PSObject
+	// MS-PSRP 2.2.2.21 wraps the state in a PipelineState property.
 	var stateVal int32
 	var exception interface{}
 
 	switch v := objs[0].(type) {
 	case int32:
-		// Simple int32 value (used in unit tests)
+		// Accept the bare value from legacy callers on input only.
 		stateVal = v
 	case *serialization.PSObject:
 		value, _ := v.Get("PipelineState")
@@ -802,7 +787,7 @@ func (p *Pipeline) handleHostCall(ctx context.Context, msg *messages.Message) er
 
 	// Execute the host callback
 	h := p.transport.Host()
-	response := host.NewCallbackHandler(h).HandleCall(call)
+	response := host.NewCallbackHandler(h).HandleCallContext(ctx, call)
 	if !call.RequiresResponse() {
 		return nil
 	}

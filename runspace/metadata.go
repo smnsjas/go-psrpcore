@@ -199,6 +199,20 @@ func parseCommandMetadata(obj *serialization.PSObject) (*objects.CommandMetadata
 		return nil, fmt.Errorf("%w: invalid command type for %s", ErrProtocolViolation, name)
 	}
 	meta := &objects.CommandMetadata{Name: name, CommandType: int(kind)}
+	meta.Namespace, _ = psProperty[string](obj, "Namespace")
+	meta.ResolvedCommandName, _ = psProperty[string](obj, "ResolvedCommandName")
+	if value, _ := obj.Get("HelpUri"); value != nil {
+		uri, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: HelpUri has type %T", ErrProtocolViolation, value)
+		}
+		meta.HelpURI = &uri
+	}
+	var err error
+	meta.OutputTypes, err = metadataStrings(obj, "OutputType")
+	if err != nil {
+		return nil, err
+	}
 	value, _ := obj.Get("Parameters")
 	params, err := commandParameterMap(value)
 	if err != nil {
@@ -208,15 +222,53 @@ func parseCommandMetadata(obj *serialization.PSObject) (*objects.CommandMetadata
 		return meta, nil
 	}
 	meta.Parameters = make(map[string]objects.ParameterMetadata, len(params))
-	for name, raw := range params {
-		param, ok := raw.(*serialization.PSObject)
-		if !ok {
-			return nil, fmt.Errorf("%w: invalid command parameter %s", ErrProtocolViolation, name)
+	for key, raw := range params {
+		param, err := parseParameterMetadata(key, raw)
+		if err != nil {
+			return nil, err
 		}
-		paramType, _ := psProperty[string](param, "ParameterType")
-		meta.Parameters[name] = objects.ParameterMetadata{Name: name, Type: paramType}
+		meta.Parameters[key] = param
 	}
 	return meta, nil
+}
+
+func parseParameterMetadata(name string, raw any) (objects.ParameterMetadata, error) {
+	var result objects.ParameterMetadata
+	param, ok := raw.(*serialization.PSObject)
+	if !ok || name == "" {
+		return result, fmt.Errorf("%w: invalid command parameter %q", ErrProtocolViolation, name)
+	}
+	if n, present := param.Get("Name"); present && n != name {
+		return result, fmt.Errorf("%w: parameter name does not match dictionary key %q", ErrProtocolViolation, name)
+	}
+	result.Name = name
+	result.Type, _ = psProperty[string](param, "ParameterType")
+	result.SwitchParameter, _ = psProperty[bool](param, "SwitchParameter")
+	result.IsDynamic, _ = psProperty[bool](param, "IsDynamic")
+	var err error
+	result.Aliases, err = metadataStrings(param, "Aliases")
+	return result, err
+}
+
+// Missing and null lists remain nil. A present empty list stays distinct.
+func metadataStrings(obj *serialization.PSObject, field string) ([]string, error) {
+	value, _ := obj.Get(field)
+	if value == nil {
+		return nil, nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s has type %T", ErrProtocolViolation, field, value)
+	}
+	names := make([]string, len(items))
+	for i, item := range items {
+		text, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s[%d] has type %T", ErrProtocolViolation, field, i, item)
+		}
+		names[i] = text
+	}
+	return names, nil
 }
 
 func commandParameterMap(value any) (map[string]any, error) {

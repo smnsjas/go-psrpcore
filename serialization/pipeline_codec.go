@@ -98,24 +98,6 @@ func streamOptionsName(options int) string {
 	return strings.Join(parts, ", ")
 }
 
-// HostInfoToPSObject converts the HostInfo advertised to the peer.
-func HostInfoToPSObject(info *objects.HostInfo) *PSObject {
-	if info == nil {
-		info = &objects.HostInfo{
-			IsHostNull: true, IsHostUINull: true, IsHostRawUINull: true, UseRunspaceHost: true,
-		}
-	}
-	if info.HostDefaultData != nil && len(info.HostDefaultData.Data) > 0 {
-		return &PSObject{encodeErr: fmt.Errorf("custom PSRP host default data is not supported")}
-	}
-	return remotingProperties(
-		remotingProperty{"_isHostNull", info.IsHostNull},
-		remotingProperty{"_isHostUINull", info.IsHostUINull},
-		remotingProperty{"_isHostRawUINull", info.IsHostRawUINull},
-		remotingProperty{"_useRunspaceHost", info.UseRunspaceHost},
-	)
-}
-
 // CommandToPSObject converts a command into PowerShell's remoting property bag.
 // Invalid settings cause serialization of the result to fail.
 func CommandToPSObject(c *objects.Command) *PSObject {

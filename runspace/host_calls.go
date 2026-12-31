@@ -153,5 +153,5 @@ func (p *Pool) callHost(ctx context.Context, call *host.RemoteHostCall) *host.Re
 	}); ok {
 		return h.HandleHostCall(ctx, call)
 	}
-	return handler.HandleCall(call)
+	return handler.HandleCallContext(ctx, call)
 }

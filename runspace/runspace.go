@@ -63,7 +63,6 @@ import (
 	"github.com/smnsjas/go-psrpcore/fragments"
 	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/messages"
-	"github.com/smnsjas/go-psrpcore/objects"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/serialization"
 )
@@ -1091,12 +1090,7 @@ func (p *Pool) createInitRunspacePoolMessage(minRunspaces, maxRunspaces int) (*m
 		return nil, fmt.Errorf("runspace counts out of range: minimum %d, maximum %d", minRunspaces, maxRunspaces)
 	}
 	h := p.Host()
-	_, nullHost := h.(*host.NullHost)
-	hostInfo := serialization.HostInfoToPSObject(&objects.HostInfo{
-		IsHostNull:      nullHost,
-		IsHostUINull:    nullHost || h.UI() == nil,
-		IsHostRawUINull: true,
-	})
+	hostInfo := serialization.HostInfoToPSObject(host.Info(h))
 	serializer := serialization.NewSerializer()
 	defer serializer.Close()
 	initData, err := serializer.SerializeRaw(&serialization.PSObject{Members: map[string]any{

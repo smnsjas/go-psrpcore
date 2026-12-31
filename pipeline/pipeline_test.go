@@ -3,7 +3,6 @@ package pipeline
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -123,71 +122,34 @@ func TestUnexpectedPipelineMessage(t *testing.T) {
 }
 
 func TestPipeline_Invoke(t *testing.T) {
-	tests := []struct {
-		name          string
-		transportErr  error
-		expectedState State
-		expectError   bool
-	}{
-		{
-			name:          "Success",
-			transportErr:  nil,
-			expectedState: StateRunning,
-			expectError:   false,
-		},
-		{
-			name:          "TransportFailure",
-			transportErr:  errors.New("network error"),
-			expectedState: StateNotStarted, // Should stay NotStarted if send fails? Or Stopped/Failed?
-			// Looking at implementation (assumed): if SendMessage fails, Invoke returns error.
-			expectError: true,
-		},
+	tr := &mockTransport{}
+	p := New(tr, uuid.New(), "Get-Process")
+	if got := p.State(); got != StateNotStarted {
+		t.Fatalf("initial state = %v, want NotStarted", got)
 	}
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.State(); got != StateRunning {
+		t.Errorf("state = %v, want Running", got)
+	}
+	sent := tr.GetSent()
+	if len(sent) != 1 || sent[0].Type != messages.MessageTypeCreatePipeline || sent[0].PipelineID != p.ID() {
+		t.Fatalf("expected one CREATE_PIPELINE for %v, got %v", p.ID(), sent)
+	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			transport := &mockTransport{err: tt.transportErr}
-			runspaceID := uuid.New()
-			cmd := "Get-Process"
-
-			p := New(transport, runspaceID, cmd)
-
-			if p.State() != StateNotStarted {
-				t.Errorf("expected initial state NotStarted, got %v", p.State())
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			err := p.Invoke(ctx)
-
-			if tt.expectError {
-				if err == nil {
-					t.Error("expected Invoke error, got nil")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Invoke failed: %v", err)
-				}
-			}
-
-			// If transport error, state might be unchanged or Failed depending on implementation.
-			// Currently implementation likely keeps it NotStarted or transitions back.
-			if !tt.expectError && p.State() != tt.expectedState {
-				t.Errorf("expected state %v, got %v", tt.expectedState, p.State())
-			}
-
-			if !tt.expectError {
-				// Verify CREATE_PIPELINE message was sent
-				sent := transport.GetSent()
-				if len(sent) != 1 {
-					t.Fatalf("expected 1 message sent, got %d", len(sent))
-				}
-				msg := sent[0]
-				if msg.Type != messages.MessageTypeCreatePipeline {
-					t.Errorf("expected CreatePipeline message, got %v", msg.Type)
-				}
-			}
-		})
+func TestPipeline_InvokeTransportFailure(t *testing.T) {
+	cause := errors.New("network error")
+	p := New(&mockTransport{err: cause}, uuid.New(), "Get-Process")
+	if err := p.Invoke(t.Context()); !errors.Is(err, cause) {
+		t.Fatalf("Invoke returned %v, want %v", err, cause)
+	}
+	if got := p.State(); got != StateFailed {
+		t.Fatalf("state = %v, want Failed", got)
+	}
+	if err := p.Wait(); !errors.Is(err, cause) {
+		t.Errorf("Wait returned %v, want %v", err, cause)
 	}
 }
 
@@ -716,141 +678,64 @@ func TestPipeline_HandleMessage_HostCall(t *testing.T) {
 	}
 }
 
-// TestPipeline_SendInputBatch table-driven tests for batch input sending.
 func TestPipeline_SendInputBatch(t *testing.T) {
-	const greeting = "hello"
-	tests := []struct {
-		name         string
-		items        []interface{}
-		transportErr error
-		skipInvoke   bool // if true, don't invoke first (test wrong state)
-		expectError  bool
-		wantErrStr   string
-		wantMsgCount int
+	for _, tc := range []struct {
+		name  string
+		items []any
 	}{
-		{
-			name:         "empty_input_noop",
-			items:        nil,
-			wantMsgCount: 1, // only the CREATE_PIPELINE from Invoke
-		},
-		{
-			name:         "single_item",
-			items:        []interface{}{greeting},
-			wantMsgCount: 2, // CREATE_PIPELINE + 1 PIPELINE_INPUT
-		},
-		{
-			name: "multiple_items",
-			items: []interface{}{
-				"item-1",
-				"item-2",
-				"item-3",
-			},
-			wantMsgCount: 4, // CREATE_PIPELINE + 3 PIPELINE_INPUT
-		},
-		{
-			name:         "not_running_state",
-			items:        []interface{}{greeting},
-			skipInvoke:   true,
-			expectError:  true,
-			wantErrStr:   "not running",
-			wantMsgCount: 0,
-		},
-		{
-			name:         "transport_error",
-			items:        []interface{}{greeting},
-			transportErr: errors.New("network failure"),
-			expectError:  true,
-			wantErrStr:   "network failure",
-		},
-	}
-
-	for _, tc := range tests {
+		{"empty", nil},
+		{"single", []any{"hello"}},
+		{"ordered", []any{"first", "second", "third", "fourth", "fifth"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := &mockTransport{}
-
-			runspaceID := uuid.New()
-			p := New(tr, runspaceID, "test-command")
-
-			if !tc.skipInvoke {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				if err := p.Invoke(ctx); err != nil {
-					t.Fatalf("Invoke failed: %v", err)
-				}
-
-				// Set transport error after invoke succeeds
-				if tc.transportErr != nil {
-					tr.mu.Lock()
-					tr.err = tc.transportErr
-					tr.mu.Unlock()
-				}
+			p := New(tr, uuid.New(), "test-command")
+			if err := p.Invoke(t.Context()); err != nil {
+				t.Fatal(err)
 			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			err := p.SendInputBatch(ctx, tc.items)
-
-			if tc.expectError {
-				if err == nil {
-					t.Fatal("SendInputBatch() should have failed")
-				}
-				if tc.wantErrStr != "" && !strings.Contains(err.Error(), tc.wantErrStr) {
-					t.Errorf("error = %v, want substring %q", err, tc.wantErrStr)
-				}
-				return
+			if err := p.SendInputBatch(t.Context(), tc.items); err != nil {
+				t.Fatal(err)
 			}
-
-			if err != nil {
-				t.Fatalf("SendInputBatch() error = %v", err)
-			}
-
 			sent := tr.GetSent()
-			if len(sent) != tc.wantMsgCount {
-				t.Errorf("messages sent = %d, want %d", len(sent), tc.wantMsgCount)
+			if len(sent) != len(tc.items)+1 || sent[0].Type != messages.MessageTypeCreatePipeline {
+				t.Fatalf("expected CREATE_PIPELINE followed by %d inputs, got %v", len(tc.items), sent)
 			}
-
-			// Verify all batch messages are PIPELINE_INPUT type
-			for i := 1; i < len(sent); i++ {
-				if sent[i].Type != messages.MessageTypePipelineInput {
-					t.Errorf("message[%d] type = %v, want PipelineInput",
-						i, sent[i].Type)
-				}
-			}
+			checkBatchInputs(t, sent[1:], p.ID(), tc.items)
 		})
 	}
 }
 
-// TestPipeline_SendInputBatch_PreservesOrder verifies that items are
-// sent in the same order they are provided, matching MS-PSRP requirements.
-func TestPipeline_SendInputBatch_PreservesOrder(t *testing.T) {
-	tr := &mockTransport{}
-	runspaceID := uuid.New()
-	p := New(tr, runspaceID, "test-command")
-
-	ctx := context.Background()
-	if err := p.Invoke(ctx); err != nil {
-		t.Fatalf("Invoke failed: %v", err)
-	}
-
-	items := []interface{}{"first", "second", "third", "fourth", "fifth"}
-	if err := p.SendInputBatch(ctx, items); err != nil {
-		t.Fatalf("SendInputBatch() error = %v", err)
-	}
-
-	sent := tr.GetSent()
-	// First message is CREATE_PIPELINE, remaining are PIPELINE_INPUT
-	inputMsgs := sent[1:]
-	if len(inputMsgs) != 5 {
-		t.Fatalf("got %d input messages, want 5", len(inputMsgs))
-	}
-
-	// Verify each message carries the correct pipeline ID and type
-	for i, msg := range inputMsgs {
-		if msg.Type != messages.MessageTypePipelineInput {
-			t.Errorf("message[%d] type = %v, want PipelineInput", i, msg.Type)
+func checkBatchInputs(t *testing.T, sent []*messages.Message, id uuid.UUID, want []any) {
+	t.Helper()
+	d := serialization.NewDeserializer()
+	defer d.Close()
+	for i, msg := range sent {
+		if msg.Type != messages.MessageTypePipelineInput || msg.PipelineID != id {
+			t.Fatalf("input %d has type %v and pipeline %v, want PIPELINE_INPUT for %v", i, msg.Type, msg.PipelineID, id)
 		}
-		if msg.PipelineID != p.ID() {
-			t.Errorf("message[%d] pipelineID = %v, want %v", i, msg.PipelineID, p.ID())
+		got, err := d.Deserialize(msg.Data)
+		if err != nil || len(got) != 1 || got[0] != want[i] {
+			t.Fatalf("input %d = %v, %v, want %q", i, got, err, want[i])
+		}
+	}
+}
+
+func TestPipeline_SendInputBatchErrors(t *testing.T) {
+	for _, items := range [][]any{{1}, {1, 2}} {
+		tr := &mockTransport{}
+		p := New(tr, uuid.New(), "test-command")
+		if err := p.SendInputBatch(t.Context(), items); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("before Invoke with %d items, got %v, want ErrInvalidState", len(items), err)
+		}
+		if err := p.Invoke(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		cause := errors.New("network failure")
+		tr.mu.Lock()
+		tr.err = cause
+		tr.mu.Unlock()
+		if err := p.SendInputBatch(t.Context(), items); !errors.Is(err, cause) {
+			t.Fatalf("sending %d items returned %v, want %v", len(items), err, cause)
 		}
 	}
 }

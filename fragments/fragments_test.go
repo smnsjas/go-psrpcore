@@ -3,6 +3,7 @@ package fragments
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -306,94 +307,31 @@ func TestAssemblerDuplicate(t *testing.T) {
 
 func TestAssemblerDoSProtection(t *testing.T) {
 	t.Run("max pending messages", func(t *testing.T) {
-		a := NewAssemblerWithLimits(2, 100) // Only allow 2 pending messages
-
-		// Add first message (incomplete)
-		frag1 := &Fragment{
-			ObjectID:   1,
-			FragmentID: 0,
-			Start:      true,
-			End:        false,
-			Data:       []byte("test1"),
+		a := NewAssemblerWithLimits(2, 100)
+		for _, id := range []uint64{1, 2} {
+			if _, _, err := a.Add(&Fragment{ObjectID: id, Start: true}); err != nil {
+				t.Fatal(err)
+			}
 		}
-		_, _, err := a.Add(frag1)
-		if err != nil {
-			t.Fatalf("first message failed: %v", err)
+		_, _, err := a.Add(&Fragment{ObjectID: 3, Start: true})
+		if err == nil || !strings.Contains(err.Error(), "too many pending messages") {
+			t.Fatalf("third pending message: %v", err)
 		}
-
-		// Add second message (incomplete)
-		frag2 := &Fragment{
-			ObjectID:   2,
-			FragmentID: 0,
-			Start:      true,
-			End:        false,
-			Data:       []byte("test2"),
-		}
-		_, _, err = a.Add(frag2)
-		if err != nil {
-			t.Fatalf("second message failed: %v", err)
-		}
-
-		// Third message should be rejected
-		frag3 := &Fragment{
-			ObjectID:   3,
-			FragmentID: 0,
-			Start:      true,
-			End:        false,
-			Data:       []byte("test3"),
-		}
-		_, _, err = a.Add(frag3)
-		if err == nil {
-			t.Fatal("expected error for exceeding max pending messages")
-		}
-		if !bytes.Contains([]byte(err.Error()), []byte("too many pending messages")) {
-			t.Errorf("unexpected error: %v", err)
+		if a.Pending() != 2 {
+			t.Fatalf("pending messages after rejection = %d, want 2", a.Pending())
 		}
 	})
 
 	t.Run("max fragments per message", func(t *testing.T) {
-		a := NewAssemblerWithLimits(100, 2) // Only allow 2 fragments per message
-
-		// Add first fragment
-		frag1 := &Fragment{
-			ObjectID:   1,
-			FragmentID: 0,
-			Start:      true,
-			End:        false,
-			Data:       []byte("test1"),
+		a := NewAssemblerWithLimits(100, 2)
+		for _, id := range []uint64{0, 1} {
+			if _, _, err := a.Add(&Fragment{ObjectID: 1, FragmentID: id, Start: id == 0}); err != nil {
+				t.Fatal(err)
+			}
 		}
-		_, _, err := a.Add(frag1)
-		if err != nil {
-			t.Fatalf("first fragment failed: %v", err)
-		}
-
-		// Add second fragment
-		frag2 := &Fragment{
-			ObjectID:   1,
-			FragmentID: 1,
-			Start:      false,
-			End:        false,
-			Data:       []byte("test2"),
-		}
-		_, _, err = a.Add(frag2)
-		if err != nil {
-			t.Fatalf("second fragment failed: %v", err)
-		}
-
-		// Third fragment should be rejected
-		frag3 := &Fragment{
-			ObjectID:   1,
-			FragmentID: 2,
-			Start:      false,
-			End:        true,
-			Data:       []byte("test3"),
-		}
-		_, _, err = a.Add(frag3)
-		if err == nil {
-			t.Fatal("expected error for exceeding max fragments")
-		}
-		if !bytes.Contains([]byte(err.Error()), []byte("too many fragments")) {
-			t.Errorf("unexpected error: %v", err)
+		_, _, err := a.Add(&Fragment{ObjectID: 1, FragmentID: 2, End: true})
+		if err == nil || !strings.Contains(err.Error(), "too many fragments") {
+			t.Fatalf("third fragment: %v", err)
 		}
 	})
 }

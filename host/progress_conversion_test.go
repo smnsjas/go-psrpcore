@@ -113,29 +113,8 @@ func TestConvertToProgressRecord(t *testing.T) {
 				return
 			}
 
-			if got.ActivityID != tt.want.ActivityID {
-				t.Errorf("ActivityId = %d, want %d", got.ActivityID, tt.want.ActivityID)
-			}
-			if got.ParentActivityID != tt.want.ParentActivityID {
-				t.Errorf("ParentActivityId = %d, want %d", got.ParentActivityID, tt.want.ParentActivityID)
-			}
-			if got.Activity != tt.want.Activity {
-				t.Errorf("Activity = %q, want %q", got.Activity, tt.want.Activity)
-			}
-			if got.StatusDescription != tt.want.StatusDescription {
-				t.Errorf("StatusDescription = %q, want %q", got.StatusDescription, tt.want.StatusDescription)
-			}
-			if got.CurrentOperation != tt.want.CurrentOperation {
-				t.Errorf("CurrentOperation = %q, want %q", got.CurrentOperation, tt.want.CurrentOperation)
-			}
-			if got.PercentComplete != tt.want.PercentComplete {
-				t.Errorf("PercentComplete = %d, want %d", got.PercentComplete, tt.want.PercentComplete)
-			}
-			if got.SecondsRemaining != tt.want.SecondsRemaining {
-				t.Errorf("SecondsRemaining = %d, want %d", got.SecondsRemaining, tt.want.SecondsRemaining)
-			}
-			if got.RecordType != tt.want.RecordType {
-				t.Errorf("RecordType = %d, want %d", got.RecordType, tt.want.RecordType)
+			if got == nil || *got != *tt.want {
+				t.Errorf("progress record = %+v, want %+v", got, tt.want)
 			}
 		})
 	}

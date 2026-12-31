@@ -983,18 +983,13 @@ func TestRunspacePool_PipelineCleanup(t *testing.T) {
 		t.Fatal("Pipeline not found in map immediately after creation")
 	}
 
-	msg := &messages.Message{
-		PipelineID: pl.ID(),
-		Type:       messages.MessageTypePipelineState,
-		Data:       []byte{},
+	msg := messages.NewPipelineState(pool.ID(), pl.ID(), messages.PipelineStateCompleted, nil)
+	if err := pl.HandleMessage(msg); err != nil {
+		t.Fatal(err)
 	}
-
-	err = pl.HandleMessage(msg)
-	if err != nil {
-		t.Fatalf("HandleMessage failed: %v", err)
+	if pl.State() != pipeline.StateCompleted {
+		t.Fatalf("state = %v, want Completed", pl.State())
 	}
-
-	time.Sleep(200 * time.Millisecond)
 
 	if _, ok := pool.pipelines.Load(pl.ID()); ok {
 		t.Error("Pipeline was NOT removed from map after completion")

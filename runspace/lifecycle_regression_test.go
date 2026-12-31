@@ -150,6 +150,51 @@ func TestPipelineRegistryRollsBackAndRemovesTerminalPipeline(t *testing.T) {
 	}
 }
 
+type hostReplyTransport struct {
+	*mockTransport
+	targets   []uuid.UUID
+	fragments []int
+}
+
+func (tr *hostReplyTransport) SendHostResponse(_ context.Context, id uuid.UUID, parts [][]byte) error {
+	tr.targets = append(tr.targets, id)
+	tr.fragments = append(tr.fragments, len(parts))
+	return nil
+}
+
+func (tr *hostReplyTransport) SendPipelineDataBatchContext(context.Context, uuid.UUID, [][]byte) error {
+	return errors.New("mixed host responses batched as regular input")
+}
+
+func TestHostResponseRouting(t *testing.T) {
+	tr := &hostReplyTransport{mockTransport: newMockTransport()}
+	poolID, pipelineID := uuid.New(), uuid.New()
+	pool := New(tr, poolID)
+	if err := pool.SendMessage(t.Context(), messages.NewRunspaceHostResponse(poolID, nil)); err != nil {
+		t.Fatal(err)
+	}
+	input := messages.NewPipelineInput(poolID, pipelineID, []byte("<Nil/>"))
+	reply := messages.NewPipelineHostResponse(poolID, pipelineID, make([]byte, fragments.MaxBlobSize))
+	if err := pool.SendMessages(t.Context(), []*messages.Message{input, reply}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.targets) != 2 || tr.targets[0] != uuid.Nil || tr.targets[1] != pipelineID {
+		t.Fatalf("host reply targets = %v, want pool then pipeline %s", tr.targets, pipelineID)
+	}
+	if tr.fragments[0] != 1 || tr.fragments[1] != 2 {
+		t.Fatalf("host reply fragment counts = %v, want [1 2]", tr.fragments)
+	}
+	regular, err := fragments.Read(tr.writeBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regular.Release()
+	want, err := input.Encode()
+	if err != nil || !bytes.Equal(regular.Data, want) || tr.writeBuf.Len() != 0 {
+		t.Fatalf("expected only the input on the regular stream: %v", err)
+	}
+}
+
 type contextSendTransport struct {
 	*mockTransport
 	started chan bool

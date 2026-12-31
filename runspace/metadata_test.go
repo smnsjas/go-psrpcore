@@ -2,16 +2,22 @@ package runspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/fragments"
 	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/objects"
+	"github.com/smnsjas/go-psrpcore/serialization"
 )
+
+const commandTypeField = "CommandType"
 
 func TestGetCommandMetadata(t *testing.T) {
 	t.Run("default capacity", func(t *testing.T) { testGetCommandMetadata(t, 0) })
@@ -53,10 +59,16 @@ func testGetCommandMetadata(t *testing.T, capacity int) {
 	if len(results) != 1 {
 		t.Fatalf("received %d metadata records, want 1", len(results))
 	}
-	cmd := results[0]
-	id := cmd.Parameters["Id"]
-	if cmd.Name != "Get-Process" || cmd.CommandType != 8 || id.Name != "Id" || id.Type != "System.Int32" {
-		t.Fatalf("unexpected metadata: %+v", cmd)
+	const id = "Id"
+	want := &objects.CommandMetadata{
+		Name: "Get-Process", CommandType: 8, Namespace: "Test",
+		OutputTypes: []string{"Process", "String"},
+		Parameters: map[string]objects.ParameterMetadata{
+			id: {Name: id, Type: "System.Int32", Aliases: []string{"PID"}, IsDynamic: true},
+		},
+	}
+	if !reflect.DeepEqual(results[0], want) {
+		t.Fatalf("metadata = %+v, want %+v", results[0], want)
 	}
 	if active := pool.GetActivePipelineIDs(); len(active) != 0 {
 		t.Fatalf("metadata pipeline remained registered: %v", active)
@@ -83,7 +95,7 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 	if !ok || len(names) != 1 || names[0] != pattern {
 		return fmt.Errorf("unexpected metadata search patterns: %v", names)
 	}
-	for _, name := range []string{"CommandType", "Namespace", "ArgumentList"} {
+	for _, name := range []string{commandTypeField, "Namespace", "ArgumentList"} {
 		if _, ok := obj.Get(name); !ok {
 			return fmt.Errorf("metadata request missing %s", name)
 		}
@@ -91,10 +103,12 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 
 	count := []byte(`<Obj RefId="0"><MS><I32 N="Count">1</I32></MS></Obj>`)
 	meta := []byte(`<Obj RefId="0"><MS><S N="Name">Get-Process</S>` +
+		`<S N="Namespace">Test</S><Nil N="HelpUri"/><Obj N="OutputType" RefId="4"><LST><S>Process</S><S>String</S></LST></Obj>` +
 		`<Obj N="CommandType" RefId="1"><ToString>Cmdlet</ToString><I32>8</I32></Obj>` +
 		`<Obj N="Parameters" RefId="2"><TN RefId="0"><T>System.Collections.Generic.Dictionary</T></TN>` +
 		`<DCT><En><S N="Key">Id</S>` +
-		`<Obj N="Value" RefId="3"><Props><S N="ParameterType">System.Int32</S></Props></Obj>` +
+		`<Obj N="Value" RefId="3"><Props><S N="ParameterType">System.Int32</S><B N="IsDynamic">true</B>` +
+		`<Obj N="Aliases" RefId="5"><LST><S>PID</S></LST></Obj></Props></Obj>` +
 		`</En></DCT></Obj></MS></Obj>`)
 	// Diagnostic records must not stall the dispatcher before the metadata.
 	var reply []*messages.Message
@@ -115,6 +129,19 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 		messages.NewPipelineState(poolID, request.PipelineID, messages.PipelineStateCompleted, nil),
 	)
 	return sendPeerMessages(server, reply...)
+}
+
+func TestMalformedCommandMetadata(t *testing.T) {
+	for field, value := range map[string]any{
+		"HelpUri":    false,
+		"OutputType": []any{int32(42)},
+		"Parameters": map[string]any{"Id": &serialization.PSObject{Members: map[string]any{"Aliases": true}}},
+	} {
+		obj := &serialization.PSObject{Members: map[string]any{"Name": "Get-Item", commandTypeField: int32(8), field: value}}
+		if _, err := parseCommandMetadata(obj); !errors.Is(err, ErrProtocolViolation) {
+			t.Errorf("invalid %s returned %v", field, err)
+		}
+	}
 }
 
 func sendPeerMessages(w io.Writer, msgs ...*messages.Message) error {

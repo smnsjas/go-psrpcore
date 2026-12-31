@@ -3,8 +3,11 @@ package psrpcli
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/smnsjas/go-psrpcore/objects"
 
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/serialization"
@@ -33,18 +36,14 @@ func TestPowerShellMetadataAndStop(t *testing.T) {
 	})
 
 	t.Run("metadata", func(t *testing.T) {
-		const name = "Get-Date"
-		commands, err := session.Pool.GetCommandMetadata(ctx, []string{name})
+		commands, err := session.Pool.GetCommandMetadata(ctx, []string{dateCommand})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(commands) != 1 {
 			t.Fatalf("metadata returned %d commands, want 1", len(commands))
 		}
-		cmd := commands[0]
-		if cmd.Name != name || cmd.CommandType != 8 || cmd.Parameters["Date"].Type != "System.DateTime" {
-			t.Fatalf("unexpected command metadata: %+v", cmd)
-		}
+		assertDateMetadata(t, commands[0])
 	})
 	t.Run("stop", func(t *testing.T) {
 		assertPowerShellStop(ctx, t, session)
@@ -52,6 +51,22 @@ func TestPowerShellMetadataAndStop(t *testing.T) {
 	t.Run("forwarded event", func(t *testing.T) {
 		assertForwardedEvent(ctx, t, session)
 	})
+}
+
+const dateCommand = "Get-Date"
+
+func assertDateMetadata(t *testing.T, cmd *objects.CommandMetadata) {
+	t.Helper()
+	if cmd.Name != dateCommand || cmd.CommandType != 8 || cmd.Parameters["Date"].Type != "System.DateTime" {
+		t.Fatalf("unexpected command metadata: %+v", cmd)
+	}
+	if cmd.HelpURI == nil || *cmd.HelpURI == "" || !slices.Contains(cmd.OutputTypes, "System.DateTime") {
+		t.Fatalf("missing Get-Date documentation or output types: %+v", cmd)
+	}
+	verbose := cmd.Parameters["Verbose"]
+	if !verbose.SwitchParameter || verbose.IsDynamic || !slices.Contains(verbose.Aliases, "vb") {
+		t.Fatalf("unexpected Verbose metadata: %+v", verbose)
+	}
 }
 
 func assertForwardedEvent(ctx context.Context, t *testing.T, session *Session) {

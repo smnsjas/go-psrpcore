@@ -224,40 +224,23 @@ func TestPipeline_HandleMessage_Output(t *testing.T) {
 }
 
 func TestPipeline_Completion(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Serialize state value 4 (Completed) as CLIXML
-	ser := serialization.NewSerializer()
-	stateData, err := ser.Serialize(int32(4))
-	if err != nil {
-		t.Fatalf("failed to serialize state: %v", err)
+	p := New(&mockTransport{}, uuid.New(), "test")
+	defer p.Cancel()
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-
-	// Simulate State Completed
-	stateMsg := &messages.Message{
-		Type:       messages.MessageTypePipelineState,
-		PipelineID: p.ID(),
-		Data:       stateData,
+	// Older callers can supply a bare Int32 instead of a state object.
+	msg := messages.NewPipelineState(p.runspaceID, p.ID(), messages.PipelineStateCompleted, []byte("<I32>4</I32>"))
+	if err := p.HandleMessage(msg); err != nil {
+		t.Fatal(err)
 	}
-
-	// Handle completion
-	_ = p.HandleMessage(stateMsg)
-
-	// Check state
 	if p.State() != StateCompleted {
-		t.Errorf("expected state Completed, got %v", p.State())
+		t.Fatalf("state = %v, want Completed", p.State())
 	}
-
-	// Check wait
 	select {
-	case <-p.doneCh:
-		// success
-	case <-time.After(500 * time.Millisecond): // Reduced timeout
-		t.Error("timeout waiting for completion signal")
+	case <-p.Done():
+	default:
+		t.Fatal("completion signal missing")
 	}
 }
 
@@ -342,128 +325,42 @@ func TestPipeline_Input(t *testing.T) {
 	}
 }
 
-// TestPipeline_StateTransitions tests all PSInvocationState values from MS-PSRP Section 2.2.3.9.
-// This test verifies that the pipeline correctly handles state transitions for all valid
-// PSInvocationState enum values (0-6) as defined in the PSRP protocol specification.
+// Exercise all PSInvocationState values using the PIPELINE_STATE wire layout.
 func TestPipeline_StateTransitions(t *testing.T) {
-	tests := []struct {
-		name          string
-		stateValue    int32 // PSInvocationState enum value
-		expectedState State
-		isTerminal    bool // Terminal states should close doneCh
+	for _, tc := range []struct {
+		wire     messages.PipelineState
+		want     State
+		terminal bool
 	}{
-		{
-			name:          "NotStarted (0)",
-			stateValue:    0,
-			expectedState: StateNotStarted,
-			isTerminal:    false,
-		},
-		{
-			name:          "Running (1)",
-			stateValue:    1,
-			expectedState: StateRunning,
-			isTerminal:    false,
-		},
-		{
-			name:          "Stopping (2)",
-			stateValue:    2,
-			expectedState: StateStopping,
-			isTerminal:    false,
-		},
-		{
-			name:          "Stopped (3)",
-			stateValue:    3,
-			expectedState: StateStopped,
-			isTerminal:    true,
-		},
-		{
-			name:          "Completed (4)",
-			stateValue:    4,
-			expectedState: StateCompleted,
-			isTerminal:    true,
-		},
-		{
-			name:          "Failed (5)",
-			stateValue:    5,
-			expectedState: StateFailed,
-			isTerminal:    true,
-		},
-		{
-			name:          "Disconnected (6)",
-			stateValue:    6,
-			expectedState: StateDisconnected,
-			isTerminal:    true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			transport := &mockTransport{}
-			p := New(transport, uuid.New(), "test")
-
-			// Invoke to transition to Running state
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = p.Invoke(ctx)
-
-			// Serialize the state value as CLIXML
-			ser := serialization.NewSerializer()
-			defer ser.Close()
-			stateData, err := ser.Serialize(tt.stateValue)
-			if err != nil {
-				t.Fatalf("failed to serialize state value %d: %v", tt.stateValue, err)
+		{0, StateNotStarted, false},
+		{1, StateRunning, false},
+		{2, StateStopping, false},
+		{3, StateStopped, true},
+		{4, StateCompleted, true},
+		{5, StateFailed, true},
+		{6, StateDisconnected, true},
+	} {
+		t.Run(tc.want.String(), func(t *testing.T) {
+			p := NewWithID(&mockTransport{}, uuid.New(), uuid.New())
+			defer p.Cancel()
+			msg := messages.NewPipelineState(p.runspaceID, p.ID(), tc.wire, nil)
+			if err := p.HandleMessage(msg); err != nil {
+				t.Fatal(err)
 			}
-
-			// Create PIPELINE_STATE message with the state value
-			stateMsg := &messages.Message{
-				Type:       messages.MessageTypePipelineState,
-				PipelineID: p.ID(),
-				RunspaceID: p.runspaceID,
-				Data:       stateData,
+			if got := p.State(); got != tc.want {
+				t.Fatalf("wire state %d became %v, want %v", tc.wire, got, tc.want)
 			}
-
-			// Handle the state message
-			err = p.HandleMessage(stateMsg)
-			if err != nil {
-				t.Fatalf("HandleMessage failed: %v", err)
-			}
-
-			// Verify the state transition
-			if p.State() != tt.expectedState {
-				t.Errorf("expected state %v (%d), got %v (%d)",
-					tt.expectedState, tt.expectedState,
-					p.State(), p.State())
-			}
-
-			// Verify terminal states close the doneCh
-			if tt.isTerminal {
-				select {
-				case <-p.doneCh:
-					// Success - terminal state closed the channel
-				case <-time.After(100 * time.Millisecond):
-					t.Errorf("terminal state %v did not close doneCh", tt.expectedState)
+			select {
+			case <-p.Done():
+				if !tc.terminal {
+					t.Fatal("pipeline finished on a nonterminal state")
 				}
-
-				// Verify Wait() returns without blocking
-				done := make(chan struct{})
-				go func() {
-					_ = p.Wait()
-					close(done)
-				}()
-
-				select {
-				case <-done:
-					// Success - Wait() returned
-				case <-time.After(100 * time.Millisecond):
-					t.Errorf("Wait() blocked for terminal state %v", tt.expectedState)
+				if err := p.Wait(); (err != nil) != (tc.want == StateFailed) {
+					t.Errorf("Wait returned %v for %v", err, tc.want)
 				}
-			} else {
-				// Non-terminal states should NOT close doneCh
-				select {
-				case <-p.doneCh:
-					t.Errorf("non-terminal state %v incorrectly closed doneCh", tt.expectedState)
-				case <-time.After(50 * time.Millisecond):
-					// Success - channel remains open
+			default:
+				if tc.terminal {
+					t.Fatal("pipeline did not finish on a terminal state")
 				}
 			}
 		})
@@ -496,208 +393,84 @@ func TestPipeline_StateString(t *testing.T) {
 	}
 }
 
-// TestPipeline_ChannelTimeout verifies the timeout-based back-pressure mechanism.
-// When the output buffer is full, HandleMessage should block for up to channelTimeout
-// before returning ErrBufferFull.
+// Fill the actual stream capacity so the next delivery has to wait.
+func fullStream(t *testing.T, kind messages.MessageType) (*Pipeline, *messages.Message) {
+	t.Helper()
+	p := NewWithID(&mockTransport{}, uuid.New(), uuid.New())
+	t.Cleanup(p.Cancel)
+	capacity := cap(p.Output())
+	if kind == messages.MessageTypeErrorRecord {
+		capacity = cap(p.Error())
+	}
+	msg := &messages.Message{Type: kind, PipelineID: p.ID()}
+	for range capacity {
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p, msg
+}
+
 func TestPipeline_ChannelTimeout(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-
-	// Set a very short timeout for testing
-	p.SetChannelTimeout(100 * time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Fill the output buffer completely (100 messages)
-	for i := 0; i < 100; i++ {
-		msg := &messages.Message{
-			Type:       messages.MessageTypePipelineOutput,
-			PipelineID: p.ID(),
-			Data:       []byte("test output"),
-		}
-		if err := p.HandleMessage(msg); err != nil {
-			t.Fatalf("HandleMessage failed on message %d: %v", i, err)
-		}
-	}
-
-	// The buffer is now full. The next message should block and timeout.
-	msg := &messages.Message{
-		Type:       messages.MessageTypePipelineOutput,
-		PipelineID: p.ID(),
-		Data:       []byte("overflow message"),
-	}
-
-	start := time.Now()
-	err := p.HandleMessage(msg)
-	elapsed := time.Since(start)
-
-	// Verify we got the expected error
-	if !errors.Is(err, ErrBufferFull) {
-		t.Errorf("expected ErrBufferFull, got: %v", err)
-	}
-
-	// Verify it waited approximately the timeout duration
-	if elapsed < 90*time.Millisecond || elapsed > 200*time.Millisecond {
-		t.Errorf("timeout took %v, expected ~100ms", elapsed)
+	for _, tc := range []struct {
+		name string
+		kind messages.MessageType
+	}{
+		{"output", messages.MessageTypePipelineOutput},
+		{"error", messages.MessageTypeErrorRecord},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, msg := fullStream(t, tc.kind)
+				const timeout = 100 * time.Millisecond
+				p.SetChannelTimeout(timeout)
+				start := time.Now()
+				if err := p.HandleMessage(msg); !errors.Is(err, ErrBufferFull) {
+					t.Fatalf("expected ErrBufferFull, got %v", err)
+				}
+				if elapsed := time.Since(start); elapsed != timeout {
+					t.Errorf("delivery waited %v, want %v", elapsed, timeout)
+				}
+			})
+		})
 	}
 }
 
-// TestPipeline_ChannelBackpressure verifies that slow consumers create back-pressure.
-// When messages can be consumed, they should be delivered even after initially filling the buffer.
-func TestPipeline_ChannelBackpressure(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-
-	// Set a reasonable timeout
-	p.SetChannelTimeout(2 * time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Fill the buffer
-	for i := 0; i < 100; i++ {
-		msg := &messages.Message{
-			Type:       messages.MessageTypePipelineOutput,
-			PipelineID: p.ID(),
-			Data:       []byte("test output"),
-		}
-		if err := p.HandleMessage(msg); err != nil {
-			t.Fatalf("HandleMessage failed on message %d: %v", i, err)
-		}
-	}
-
-	// Start a goroutine that slowly consumes messages
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		for i := 0; i < 10; i++ {
-			<-p.Output()
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-
-	// Try to send more messages - they should be delivered as space becomes available
-	for i := 0; i < 5; i++ {
-		msg := &messages.Message{
-			Type:       messages.MessageTypePipelineOutput,
-			PipelineID: p.ID(),
-			Data:       []byte("backpressure test"),
-		}
-		start := time.Now()
-		err := p.HandleMessage(msg)
-		elapsed := time.Since(start)
-
-		if err != nil {
-			t.Errorf("message %d failed: %v (elapsed: %v)", i, err, elapsed)
-		}
-
-		// Messages should be delivered within the timeout
-		if elapsed > 2*time.Second {
-			t.Errorf("message %d took too long: %v", i, elapsed)
-		}
-	}
-}
-
-// TestPipeline_ChannelContextCancellation verifies that HandleMessage respects
-// context cancellation and returns immediately when the pipeline is closed.
-func TestPipeline_ChannelContextCancellation(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-
-	// Set a long timeout so we can test context cancellation
-	p.SetChannelTimeout(10 * time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Fill the buffer
-	for i := 0; i < 100; i++ {
-		msg := &messages.Message{
-			Type:       messages.MessageTypePipelineOutput,
-			PipelineID: p.ID(),
-			Data:       []byte("test output"),
-		}
-		if err := p.HandleMessage(msg); err != nil {
-			t.Fatalf("HandleMessage failed on message %d: %v", i, err)
-		}
-	}
-
-	// Start a goroutine that will try to send a message (will block on full buffer)
-	errChan := make(chan error, 1)
-	go func() {
-		msg := &messages.Message{
-			Type:       messages.MessageTypePipelineOutput,
-			PipelineID: p.ID(),
-			Data:       []byte("will be canceled"),
-		}
-		errChan <- p.HandleMessage(msg)
-	}()
-
-	// Give the goroutine time to start blocking
-	time.Sleep(100 * time.Millisecond)
-
-	// Cancel the pipeline context
-	p.cancel()
-
-	// The HandleMessage call should return with context.Canceled error
+func blockedDelivery(t *testing.T, p *Pipeline, msg *messages.Message) <-chan error {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() { result <- p.HandleMessage(msg) }()
+	synctest.Wait()
 	select {
-	case err := <-errChan:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("expected context.Canceled, got: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Error("HandleMessage did not return after context cancellation")
+	case err := <-result:
+		t.Fatalf("delivery returned before the reader was ready: %v", err)
+	default:
 	}
+	return result
 }
 
-// TestPipeline_ErrorChannelTimeout verifies timeout behavior for the error channel.
-// This ensures that the error channel has the same back-pressure mechanism as the output channel.
-func TestPipeline_ErrorChannelTimeout(t *testing.T) {
-	transport := &mockTransport{}
-	p := New(transport, uuid.New(), "test")
-
-	// Set a very short timeout for testing
-	p.SetChannelTimeout(100 * time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = p.Invoke(ctx)
-
-	// Fill the error buffer completely (100 messages)
-	for i := 0; i < 100; i++ {
-		msg := &messages.Message{
-			Type:       messages.MessageTypeErrorRecord,
-			PipelineID: p.ID(),
-			Data:       []byte("test error"),
+func TestPipeline_ChannelBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, msg := fullStream(t, messages.MessageTypePipelineOutput)
+		for range 5 {
+			result := blockedDelivery(t, p, msg)
+			<-p.Output()
+			if err := <-result; err != nil {
+				t.Fatalf("delivery after making room: %v", err)
+			}
 		}
-		if err := p.HandleMessage(msg); err != nil {
-			t.Fatalf("HandleMessage failed on message %d: %v", i, err)
+	})
+}
+
+func TestPipeline_ChannelContextCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, msg := fullStream(t, messages.MessageTypePipelineOutput)
+		result := blockedDelivery(t, p, msg)
+		p.Cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-	}
-
-	// The buffer is now full. The next message should block and timeout.
-	msg := &messages.Message{
-		Type:       messages.MessageTypeErrorRecord,
-		PipelineID: p.ID(),
-		Data:       []byte("overflow error"),
-	}
-
-	start := time.Now()
-	err := p.HandleMessage(msg)
-	elapsed := time.Since(start)
-
-	// Verify we got the expected error
-	if !errors.Is(err, ErrBufferFull) {
-		t.Errorf("expected ErrBufferFull, got: %v", err)
-	}
-
-	// Verify it waited approximately the timeout duration
-	if elapsed < 90*time.Millisecond || elapsed > 200*time.Millisecond {
-		t.Errorf("timeout took %v, expected ~100ms", elapsed)
-	}
+	})
 }
 
 // TestPipeline_Builder tests the builder pattern methods.

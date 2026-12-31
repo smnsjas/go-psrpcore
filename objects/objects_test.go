@@ -182,20 +182,3 @@ func TestScriptBlock(t *testing.T) {
 		t.Errorf("ScriptBlock.String() mismatch: %q", sb.String())
 	}
 }
-
-func TestCommandMetadata(t *testing.T) {
-	const commandName = "Get-Test"
-	const parameterName = "Name"
-	t.Parallel()
-	// Simple struct test
-	cm := CommandMetadata{
-		Name:        commandName,
-		CommandType: 8,
-		Parameters: map[string]ParameterMetadata{
-			parameterName: {Name: parameterName, Type: "System.String"},
-		},
-	}
-	if cm.Name != commandName {
-		t.Error("CommandMetadata struct check failed")
-	}
-}

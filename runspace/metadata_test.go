@@ -54,7 +54,8 @@ func testGetCommandMetadata(t *testing.T, capacity int) {
 		t.Fatalf("received %d metadata records, want 1", len(results))
 	}
 	cmd := results[0]
-	if cmd.Name != "Get-Process" || cmd.CommandType != 8 || cmd.Parameters["Id"].Type != "System.Int32" {
+	id := cmd.Parameters["Id"]
+	if cmd.Name != "Get-Process" || cmd.CommandType != 8 || id.Name != "Id" || id.Type != "System.Int32" {
 		t.Fatalf("unexpected metadata: %+v", cmd)
 	}
 	if active := pool.GetActivePipelineIDs(); len(active) != 0 {
@@ -111,7 +112,7 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 	reply = append(reply,
 		messages.NewPipelineOutput(poolID, request.PipelineID, count),
 		messages.NewPipelineOutput(poolID, request.PipelineID, meta),
-		messages.NewPipelineState(poolID, request.PipelineID, messages.PipelineStateCompleted, []byte(`<I32>4</I32>`)),
+		messages.NewPipelineState(poolID, request.PipelineID, messages.PipelineStateCompleted, nil),
 	)
 	return sendPeerMessages(server, reply...)
 }

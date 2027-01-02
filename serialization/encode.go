@@ -23,6 +23,7 @@ type Serializer struct {
 	listRefs   map[*TypedList]int
 	tnRefs     map[string]int // Track type name references
 	encryptor  EncryptionProvider
+	rawPayload bool // A single PSRP payload, without an Objs wrapper.
 }
 
 // pool for serializers
@@ -64,6 +65,7 @@ func (s *Serializer) Reset() {
 	s.buf.Reset()
 	s.refCounter = 0
 	s.depth = 0
+	s.rawPayload = false
 	clear(s.objRefs)
 	clear(s.listRefs)
 	clear(s.tnRefs)
@@ -137,6 +139,7 @@ func (s *Serializer) SerializeUnsafe(v interface{}) ([]byte, error) {
 // Per MS-PSRP, message data contains serialized objects directly, not wrapped in <Objs>.
 func (s *Serializer) SerializeRaw(v interface{}) ([]byte, error) {
 	s.Reset()
+	s.rawPayload = true
 
 	if err := s.serializeValue(v); err != nil {
 		return nil, fmt.Errorf("serialize value: %w", err)
@@ -151,6 +154,7 @@ func (s *Serializer) SerializeRaw(v interface{}) ([]byte, error) {
 // on this Serializer. The caller must NOT retain the slice or modify it.
 func (s *Serializer) SerializeRawUnsafe(v interface{}) ([]byte, error) {
 	s.Reset()
+	s.rawPayload = true
 
 	if err := s.serializeValue(v); err != nil {
 		return nil, fmt.Errorf("serialize value: %w", err)

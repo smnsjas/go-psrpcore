@@ -983,6 +983,9 @@ func TestRunspacePool_PipelineCleanup(t *testing.T) {
 		t.Fatal("Pipeline not found in map immediately after creation")
 	}
 
+	if err := pl.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	msg := messages.NewPipelineState(pool.ID(), pl.ID(), messages.PipelineStateCompleted, nil)
 	if err := pl.HandleMessage(msg); err != nil {
 		t.Fatal(err)

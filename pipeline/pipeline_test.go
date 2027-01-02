@@ -100,6 +100,34 @@ func TestUnexpectedMessageDuringStop(t *testing.T) {
 	})
 }
 
+func TestPipelineIncomingStateGuard(t *testing.T) {
+	p := New(&mockTransport{}, uuid.New(), "1")
+	defer p.Cancel()
+	output := &messages.Message{Type: messages.MessageTypePipelineOutput, PipelineID: p.ID()}
+	hostCall := &messages.Message{Type: messages.MessageTypePipelineHostCall, PipelineID: p.ID()}
+	for _, msg := range []*messages.Message{output, hostCall} {
+		if err := p.HandleMessage(msg); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("before invocation, type %v returned %v", msg.Type, err)
+		}
+	}
+	if err := p.Invoke(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.HandleMessage(output); err != nil {
+		t.Fatal(err)
+	}
+	stopping := messages.NewPipelineState(p.runspaceID, p.ID(), messages.PipelineStateStopping, nil)
+	stopped := messages.NewPipelineState(p.runspaceID, p.ID(), messages.PipelineStateStopped, nil)
+	for _, msg := range []*messages.Message{stopping, output, hostCall, stopped} {
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.State() != StateStopped || len(p.Output()) != 1 || <-p.Output() != output {
+		t.Fatal("stop must retain prior output, ignore later data and accept the terminal state")
+	}
+}
+
 func TestUnexpectedPipelineMessage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport := &mockTransport{}

@@ -1144,12 +1144,6 @@ func (p *Pool) waitForOpened(ctx context.Context, expected State, startDispatch 
 			p.logf("Received RUNSPACEPOOL_INIT_DATA")
 			continue
 
-		case messages.MessageTypeSessionCapability:
-			// Server sent SESSION_CAPABILITY response - consume and continue waiting
-			// In creationXml flow, this is the server's reply to our capability message
-			p.logf("Received SESSION_CAPABILITY response")
-			continue
-
 		case messages.MessageTypeRunspacePoolState:
 			// Parse the state message
 			stateInfo, err := parseRunspacePoolState(msg.Data)
@@ -1369,15 +1363,7 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 	case messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
 		return false, p.handleSessionKey(ctx, msg)
 	case messages.MessageTypeSessionCapability:
-		caps, err := parseCapabilityData(msg.Data)
-		if err != nil {
-			p.logWarn("[dispatch] Failed to parse capability data (%T)", err)
-			break
-		}
-		p.mu.Lock()
-		p.serverProtocolVersion = caps.ProtocolVersion
-		p.serverPSVersion = caps.PSVersion
-		p.mu.Unlock()
+		return false, fmt.Errorf("%w: unexpected SESSION_CAPABILITY after negotiation", ErrProtocolViolation)
 
 	case messages.MessageTypeRunspaceHostCall:
 		return false, p.enqueueHostCall(hostCallJob{

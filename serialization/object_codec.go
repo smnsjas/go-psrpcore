@@ -193,8 +193,7 @@ func (d *Deserializer) deserializeObject(se xml.StartElement) (any, error) {
 				return nil, err
 			}
 		case xml.EndElement:
-			ref := d.objRefs[refID]
-			value := d.finalizeObject(obj, ref.usedEarly)
+			value := d.finalizeObject(obj, hasRef && d.objRefs[refID].usedEarly)
 			if hasRef {
 				d.objRefs[refID] = objectReference{value: value}
 			}

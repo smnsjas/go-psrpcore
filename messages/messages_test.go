@@ -462,6 +462,42 @@ func TestGetAvailableRunspacesCallID(t *testing.T) {
 	}
 }
 
+func TestRunspaceRequests(t *testing.T) {
+	pool := uuid.New()
+	minimum, err := NewSetMinRunspaces(pool, -1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maximum, err := NewSetMaxRunspaces(pool, math.MinInt64, math.MaxInt32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		msg  *Message
+		kind MessageType
+		wire string
+	}{
+		{minimum, MessageTypeSetMinRunspaces, `<Obj RefId="0"><MS><I64 N="ci">-1</I64><I32 N="MinRunspaces">1</I32></MS></Obj>`},
+		{maximum, MessageTypeSetMaxRunspaces,
+			`<Obj RefId="0"><MS><I64 N="ci">-9223372036854775808</I64><I32 N="MaxRunspaces">2147483647</I32></MS></Obj>`},
+		{NewResetRunspaceState(pool, 42), MessageTypeResetRunspaceState, `<Obj RefId="0"><MS><I64 N="ci">42</I64></MS></Obj>`},
+	} {
+		m := tc.msg
+		if m.Type != tc.kind || m.Destination != DestinationServer || m.RunspaceID != pool || m.PipelineID != uuid.Nil {
+			t.Errorf("wrong header for %#x: %+v", tc.kind, m)
+		}
+		if string(m.Data) != tc.wire {
+			t.Errorf("payload for %#x = %s, want %s", tc.kind, m.Data, tc.wire)
+		}
+	}
+	if _, err := NewSetMinRunspaces(pool, 1, 0); err == nil {
+		t.Error("accepted zero minimum")
+	}
+	if _, err := NewSetMaxRunspaces(pool, 1, -1); err == nil {
+		t.Error("accepted negative maximum")
+	}
+}
+
 func BenchmarkGetAvailableRunspaces(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {

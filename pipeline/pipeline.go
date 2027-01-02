@@ -664,6 +664,15 @@ func (p *Pipeline) sendToChannel(
 // before returning ErrBufferFull. This prevents unbounded memory growth while
 // avoiding deadlocks with slow consumers.
 func (p *Pipeline) HandleMessage(msg *messages.Message) error {
+	state := p.State()
+	if state == StateNotStarted {
+		return ErrInvalidState
+	}
+	// While a stop is pending, only the final state can still affect the
+	// pipeline. Output accepted before the stop remains buffered.
+	if state == StateStopping && msg.Type != messages.MessageTypePipelineState {
+		return nil
+	}
 	switch msg.Type {
 	case messages.MessageTypePipelineOutput:
 		return p.sendToChannel(p.outputCh, msg, "output")
@@ -689,20 +698,7 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 	case messages.MessageTypePipelineState:
 		p.handleState(msg.Data)
 	case messages.MessageTypePipelineHostCall:
-		if err := p.ctx.Err(); err != nil {
-			return err
-		}
-		if transport, ok := p.transport.(interface {
-			QueuePipelineHostCall(context.Context, *messages.Message, func() bool, func(error)) error
-		}); ok {
-			completedNormally := func() bool { return p.State() == StateCompleted }
-			return transport.QueuePipelineHostCall(p.ctx, msg, completedNormally, func(err error) {
-				if err != nil && p.ctx.Err() == nil {
-					p.Fail(fmt.Errorf("handle host call: %w", err))
-				}
-			})
-		}
-		return p.handleHostCall(p.ctx, msg)
+		return p.receiveHostCall(msg)
 	default:
 		// MS-PSRP 3.1.4.3 requires stopping the affected pipeline. Reserve
 		// the stop before returning, but keep the reader free for other
@@ -715,6 +711,23 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 		}
 	}
 	return nil
+}
+
+func (p *Pipeline) receiveHostCall(msg *messages.Message) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if transport, ok := p.transport.(interface {
+		QueuePipelineHostCall(context.Context, *messages.Message, func() bool, func(error)) error
+	}); ok {
+		completedNormally := func() bool { return p.State() == StateCompleted }
+		return transport.QueuePipelineHostCall(p.ctx, msg, completedNormally, func(err error) {
+			if err != nil && p.ctx.Err() == nil {
+				p.Fail(fmt.Errorf("handle host call: %w", err))
+			}
+		})
+	}
+	return p.handleHostCall(p.ctx, msg)
 }
 
 func (p *Pipeline) handleState(data []byte) {

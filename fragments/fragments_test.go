@@ -35,6 +35,28 @@ func TestFragmentHeaderInvariants(t *testing.T) {
 	}
 }
 
+func TestFragmentWireBytes(t *testing.T) {
+	// MS-PSRP 2.2.4 uses network byte order for fragment fields.
+	wire := []byte{
+		1, 2, 3, 4, 5, 6, 7, 8,
+		0, 0, 0, 0, 0, 0, 1, 2,
+		2, 0, 0, 0, 2, 'o', 'k',
+	}
+	want := Fragment{ObjectID: 0x0102030405060708, FragmentID: 258, End: true, Data: []byte("ok")}
+	encoded, err := want.Encode()
+	if err != nil || !bytes.Equal(encoded, wire) {
+		t.Fatalf("Encode() = %x, %v, want %x", encoded, err, wire)
+	}
+	got, err := Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Release()
+	if got.ObjectID != want.ObjectID || got.FragmentID != want.FragmentID || got.Start || !got.End || !bytes.Equal(got.Data, want.Data) {
+		t.Fatalf("Decode() = %+v, want %+v", got, want)
+	}
+}
+
 func TestFragmentEncodeDecode(t *testing.T) {
 	tests := []struct {
 		name string

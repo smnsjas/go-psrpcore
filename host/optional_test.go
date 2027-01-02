@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"reflect"
 	"testing"
@@ -68,6 +69,7 @@ func TestOptionalHostCalls(t *testing.T) {
 
 type consoleUI struct {
 	NullHostUI
+	key        KeyInfo
 	console    objects.Console
 	flushed    bool
 	colored    string
@@ -90,11 +92,11 @@ func (ui *consoleUI) SetWindowPosition(v objects.Coordinates) error {
 	ui.console.WindowPosition = v
 	return nil
 }
-func (ui *consoleUI) SetBufferSize(v objects.Size) error                 { ui.console.BufferSize = v; return nil }
-func (ui *consoleUI) SetWindowSize(v objects.Size) error                 { ui.console.WindowSize = v; return nil }
-func (ui *consoleUI) KeyAvailable() (bool, error)                        { return !ui.flushed, nil }
-func (ui *consoleUI) FlushInputBuffer() error                            { ui.flushed = true; return nil }
-func (*consoleUI) ReadKey(ctx context.Context, _ int32) (KeyInfo, error) { return KeyInfo{}, ctx.Err() }
+func (ui *consoleUI) SetBufferSize(v objects.Size) error                    { ui.console.BufferSize = v; return nil }
+func (ui *consoleUI) SetWindowSize(v objects.Size) error                    { ui.console.WindowSize = v; return nil }
+func (ui *consoleUI) KeyAvailable() (bool, error)                           { return !ui.flushed, nil }
+func (ui *consoleUI) FlushInputBuffer() error                               { ui.flushed = true; return nil }
+func (ui *consoleUI) ReadKey(ctx context.Context, _ int32) (KeyInfo, error) { return ui.key, ctx.Err() }
 func (ui *consoleUI) WriteColor(fg, bg int32, text string, newline bool) {
 	if fg == 5 && bg == 1 && newline {
 		ui.colored = text
@@ -118,6 +120,24 @@ func invokeConsole(t *testing.T, ui *consoleUI, method MethodID, args ...any) an
 		t.Fatalf("%s: %v", method, got.ReturnValue)
 	}
 	return got.ReturnValue
+}
+
+func TestReadKeyResponse(t *testing.T) {
+	// Right Alt and Shift are independent bits (MS-PSRP 2.2.3.27).
+	ui := &consoleUI{key: KeyInfo{VirtualKeyCode: 65, Character: 'A', ControlKeyState: 0x01 | 0x10, KeyDown: true}}
+	value := invokeConsole(t, ui, MethodIDReadKey, int32(4))
+	data, err := EncodeRemoteHostResponse(&RemoteHostResponse{CallID: 9, MethodID: MethodIDReadKey, ReturnValue: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{
+		`<I32 N="virtualKeyCode">65</I32>`, `<C N="character">65</C>`,
+		`<I32 N="controlKeyState">17</I32>`, `<B N="keyDown">true</B>`,
+	} {
+		if !bytes.Contains(data, []byte(field)) {
+			t.Errorf("missing %s in %s", field, data)
+		}
+	}
 }
 
 func TestConsoleProperties(t *testing.T) {

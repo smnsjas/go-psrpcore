@@ -7,8 +7,10 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/serialization"
@@ -54,8 +56,6 @@ func (p *Pool) ExchangeSessionKey(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-p.ctx.Done():
-		return p.ctx.Err()
 	case <-ready:
 		s := &p.sessionCrypto
 		s.mu.Lock()
@@ -103,8 +103,39 @@ func (p *Pool) sendPublicKey() {
 		Type: messages.MessageTypePublicKey, Destination: messages.DestinationServer,
 		RunspaceID: p.id, Data: data,
 	}
-	if err := p.SendMessage(p.ctx, msg); err != nil {
+	// MS-PSRP 3.1.6 gives the entire transfer one minute. The transport may
+	// wait for a write acknowledgment after the server receives PUBLIC_KEY.
+	ctx, cancel := context.WithTimeout(p.ctx, time.Minute)
+	defer cancel()
+	if err := p.SendMessage(ctx, msg); err != nil && ctx.Err() == nil {
 		s.finish(nil, err)
+		return
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		if p.ctx.Err() == nil {
+			p.expireSessionKey()
+		}
+	}
+}
+
+func (p *Pool) expireSessionKey() {
+	s := &p.sessionCrypto
+	s.mu.Lock()
+	if s.private == nil { // The receiver already claimed the key or the pool closed.
+		s.mu.Unlock()
+		return
+	}
+	s.private = nil
+	s.err = fmt.Errorf("PSRP session key transfer: %w", context.DeadlineExceeded)
+	close(s.ready)
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+	defer cancel()
+	if err := p.Close(ctx); err != nil {
+		p.logWarn("Failed to close pool after session key timeout (%T)", err)
 	}
 }
 
@@ -192,5 +223,7 @@ func (s *sessionCrypto) close() {
 	} else if s.ready != nil && s.err == nil {
 		close(s.ready)
 	}
-	s.err = ErrNotOpen
+	if s.err == nil {
+		s.err = ErrNotOpen
+	}
 }

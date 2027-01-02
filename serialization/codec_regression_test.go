@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/objects"
 )
 
@@ -102,6 +103,39 @@ func TestPowerShellPrimitiveFixture(t *testing.T) {
 	got := decodeFixture(t, d, data)
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("primitive round trip = %#v", got)
+	}
+}
+
+func TestPrimitiveWireValues(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+
+	for _, tc := range []struct {
+		value any
+		wire  string
+	}{
+		{int8(math.MinInt8), "<SB>-128</SB>"},
+		{uint8(math.MaxUint8), "<By>255</By>"},
+		{int16(math.MinInt16), "<I16>-32768</I16>"},
+		{uint16(math.MaxUint16), "<U16>65535</U16>"},
+		{int32(math.MinInt32), "<I32>-2147483648</I32>"},
+		{uint32(math.MaxUint32), "<U32>4294967295</U32>"},
+		{int64(math.MinInt64), "<I64>-9223372036854775808</I64>"},
+		{uint64(math.MaxUint64), "<U64>18446744073709551615</U64>"},
+		{uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff"), "<G>00112233-4455-6677-8899-aabbccddeeff</G>"},
+		{URI("a?b&c"), "<URI>a?b&amp;c</URI>"},
+		{XMLDocument("<a>_x0041_</a>"), "<XD>&lt;a&gt;_x005F_x0041_&lt;/a&gt;</XD>"},
+	} {
+		data, err := s.SerializeRaw(tc.value)
+		if err != nil || string(data) != tc.wire {
+			t.Errorf("SerializeRaw(%T) = %q, %v, want %q", tc.value, data, err, tc.wire)
+		}
+		if got := decodeFixture(t, d, []byte(tc.wire)); !reflect.DeepEqual(got, []any{tc.value}) {
+			t.Errorf("decoded %s as %#v, want %T(%v)", tc.wire, got, tc.value, tc.value)
+		}
 	}
 }
 
@@ -367,6 +401,35 @@ func TestPowerShellCollectionFixture(t *testing.T) {
 	}
 }
 
+func TestWrappedWireValues(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	d.SetPreserveTypes(true)
+	s := NewSerializer()
+	defer s.Close()
+
+	for _, tc := range []struct {
+		body  string
+		value any
+	}{
+		{`<STK><I32>3</I32><I32>2</I32><I32>1</I32></STK>`, []any{int32(3), int32(2), int32(1)}},
+		{`<QUE><I32>1</I32><I32>2</I32><I32>3</I32></QUE>`, []any{int32(1), int32(2), int32(3)}},
+		{`<LST><S>a</S><S>b</S></LST>`, []any{"a", "b"}},
+		{`<IE><S>a</S><S>b</S></IE>`, []any{"a", "b"}},
+		{`<TN RefId="0"><T>Flags</T><T>System.Enum</T></TN><ToString>All</ToString><U32>4294967295</U32>`, uint32(math.MaxUint32)},
+	} {
+		wire := `<Obj RefId="0">` + tc.body + `</Obj>`
+		obj := decodeFixture(t, d, []byte(wire))[0].(*PSObject)
+		if !reflect.DeepEqual(obj.Value, tc.value) {
+			t.Errorf("decoded %s as %#v, want %#v", tc.body, obj.Value, tc.value)
+		}
+		if data, err := s.SerializeRaw(obj); err != nil || string(data) != wire {
+			t.Errorf("re-encoded %s as %s, %v", wire, data, err)
+		}
+	}
+}
+
 func TestGenericMapOrder(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()
@@ -588,6 +651,19 @@ func TestDocumentReferencesAndRawSequence(t *testing.T) {
 	list := results[0].(*PSObject)
 	if list.Value.([]any)[0] != list || list != results[1] {
 		t.Fatal("collection references did not retain the initial object")
+	}
+}
+
+func TestEmptyRefIDAndAnonymousList(t *testing.T) {
+	t.Parallel()
+	d := NewDeserializer()
+	defer d.Close()
+	// An empty RefId is distinct from an omitted attribute (MS-PSRP 2.2.5.2.1.1).
+	const data = `<Obj RefId=""><LST><Ref RefId=""/><Obj><LST><I32>7</I32></LST></Obj></LST></Obj>`
+	obj := decodeFixture(t, d, []byte(data))[0].(*PSObject)
+	items := obj.Value.([]any)
+	if items[0] != obj || !reflect.DeepEqual(items[1], []any{int32(7)}) {
+		t.Fatalf("self-reference preserved = %v, anonymous list = %T", items[0] == obj, items[1])
 	}
 }
 

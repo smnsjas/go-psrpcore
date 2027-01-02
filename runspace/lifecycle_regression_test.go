@@ -39,6 +39,7 @@ func TestConnectResponseRequiresCompleteNegotiation(t *testing.T) {
 		{name: "initialization", msgs: []*messages.Message{capability, initData}},
 		{name: "opened without initialization", msgs: []*messages.Message{capability, opened}, wantErr: true},
 		{name: "foreign capability", msgs: []*messages.Message{&foreign, initData}, wantErr: true},
+		{name: "duplicate capability", msgs: []*messages.Message{capability, capability, initData}, wantErr: true},
 		{name: "duplicate initialization", msgs: []*messages.Message{capability, initData, initData}, wantErr: true},
 		{name: "empty", wantErr: true},
 		{name: "no capability", msgs: []*messages.Message{broken}, wantErr: true},
@@ -67,6 +68,38 @@ func TestConnectResponseRequiresCompleteNegotiation(t *testing.T) {
 				t.Fatalf("valid handshake did not open the pool: state=%s, error=%v", pool.State(), err)
 			}
 		})
+	}
+}
+
+func TestDuplicateSessionCapability(t *testing.T) {
+	for _, afterOpen := range []bool{false, true} {
+		tr := newMockTransport()
+		pool := New(tr, uuid.New())
+		capability := &messages.Message{
+			Type: messages.MessageTypeSessionCapability, Destination: messages.DestinationClient,
+			Data: []byte(`<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version></MS></Obj>`),
+		}
+		opened := messages.NewRunspacePoolStateMessage(pool.ID(), messages.RunspacePoolStateOpened, []byte(`<I32>2</I32>`))
+		sequence := []*messages.Message{capability, capability, opened}
+		if afterOpen {
+			sequence[1], sequence[2] = opened, capability
+		}
+		for _, msg := range sequence {
+			if err := tr.queueMessage(msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := pool.Open(t.Context())
+		if afterOpen {
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-pool.doneCh
+			err = pool.cleanupError
+		}
+		if !errors.Is(err, ErrProtocolViolation) || pool.State() != StateBroken {
+			t.Fatalf("duplicate capability afterOpen=%v: state=%s, err=%v", afterOpen, pool.State(), err)
+		}
 	}
 }
 

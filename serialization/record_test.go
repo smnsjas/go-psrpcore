@@ -10,6 +10,7 @@ import (
 )
 
 const extendedFlag = "SerializeExtendedInfo"
+const informationTime = "2026-01-02T03:04:05Z"
 
 func roundTripRecord(t *testing.T, record any) *PSObject {
 	t.Helper()
@@ -145,11 +146,34 @@ func TestRecordInformation(t *testing.T) {
 	}
 }
 
+func TestInformationStreamMarker(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	r := objects.InformationRecord{TimeGenerated: informationTime}
+	const marker = `<MS><B N="WriteInformationStream">true</B></MS>`
+	for _, tc := range []struct {
+		encode func(any) ([]byte, error)
+		value  any
+		stream bool
+	}{
+		{s.SerializeRaw, r, true},
+		{s.SerializeRawUnsafe, &r, true},
+		{s.Serialize, r, false},
+		{s.SerializeRaw, []any{r}, false},
+	} {
+		got, err := tc.encode(tc.value)
+		if err != nil || strings.Contains(string(got), marker) != tc.stream {
+			t.Errorf("want stream marker %v, got %s, %v", tc.stream, got, err)
+		}
+	}
+}
+
 func TestRecordInvalidInformation(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()
 	defer s.Close()
-	r := objects.InformationRecord{TimeGenerated: "2026-01-02T03:04:05Z", ManagedThreadID: -1}
+	r := objects.InformationRecord{TimeGenerated: informationTime, ManagedThreadID: -1}
 	if _, err := s.SerializeRaw(r); err == nil {
 		t.Error("negative ManagedThreadId accepted")
 	}

@@ -8,6 +8,8 @@
 
 Pure Go implementation of the PowerShell Remoting Protocol (PSRP).
 
+See the [protocol compliance matrix](docs/protocol.md) for specification sections, regression tests and known limits.
+
 Build and test with Go 1.27.5. This is the only supported toolchain.
 
 ## Overview

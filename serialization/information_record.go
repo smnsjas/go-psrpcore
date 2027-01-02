@@ -80,7 +80,7 @@ func (s *Serializer) serializeInformation(record *objects.InformationRecord, nam
 	}
 	// Do not stringify arbitrary data, which may include a protected value.
 	message, isString := record.MessageData.(string)
-	return s.serializePSObject(&PSObject{
+	obj := &PSObject{
 		TypeNames: []string{"System.Management.Automation.InformationRecord", typeNameObject},
 		ToString:  message, ToStringSet: isString,
 		Properties: map[string]any{
@@ -94,5 +94,11 @@ func (s *Serializer) serializeInformation(record *objects.InformationRecord, nam
 			"NativeThreadId":  record.NativeThreadID,
 			"ManagedThreadId": uint32(record.ManagedThreadID),
 		},
-	}, name)
+	}
+	// The stream marker belongs to the INFORMATION_RECORD message, not to
+	// an ordinary CLIXML value or a record nested inside another object.
+	if s.rawPayload && s.depth == 1 {
+		obj.Members = map[string]any{"WriteInformationStream": true}
+	}
+	return s.serializePSObject(obj, name)
 }

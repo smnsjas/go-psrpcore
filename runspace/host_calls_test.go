@@ -71,6 +71,39 @@ func TestOneWayCallWithPositiveID(t *testing.T) {
 	}
 }
 
+func TestHostResponsePreservesCallIdentity(t *testing.T) {
+	tr := newMockTransport()
+	pool := New(tr, uuid.New())
+	defer pool.cleanup(StateClosed, nil)
+	pool.ResumeOpened()
+	call := &host.RemoteHostCall{CallID: 1<<40 + 7, MethodID: host.MethodIDReadLine}
+	response := &host.RemoteHostResponse{CallID: 1, MethodID: host.MethodIDGetName, ReturnValue: "answer"}
+	for _, id := range []uuid.UUID{uuid.Nil, uuid.New()} {
+		job := hostCallJob{msg: &messages.Message{PipelineID: id}}
+		if err := pool.sendHostResponse(t.Context(), job, call, response); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := tr.readMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := messages.MessageTypeRunspaceHostResponse
+		if id != uuid.Nil {
+			want = messages.MessageTypePipelineHostResponse
+		}
+		if msg.Type != want || msg.RunspaceID != pool.ID() || msg.PipelineID != id || msg.Destination != messages.DestinationServer {
+			t.Fatalf("response sent to wrong target: %+v", msg)
+		}
+		got, err := host.DecodeRemoteHostResponse(msg.Data)
+		if err != nil || got.CallID != call.CallID || got.MethodID != call.MethodID || got.ReturnValue != response.ReturnValue {
+			t.Fatalf("host response = %+v, %v", got, err)
+		}
+		if response.CallID != 1 || response.MethodID != host.MethodIDGetName {
+			t.Fatal("mutated callback response")
+		}
+	}
+}
+
 func TestPipelineNotificationsHonorCompletion(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -95,6 +128,10 @@ func TestPipelineNotificationsHonorCompletion(t *testing.T) {
 				pool.ResumeOpened()
 				pl, err := pool.CreatePipeline("Get-Date")
 				if err != nil {
+					t.Fatal(err)
+				}
+				pl.SkipInvokeSend()
+				if err := pl.Invoke(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				for _, line := range []string{firstNotice, secondNotice} {
@@ -171,6 +208,10 @@ func TestHostCallsShareBoundedQueue(t *testing.T) {
 		pool.ResumeOpened()
 		pl, err := pool.CreatePipeline("Get-Date")
 		if err != nil {
+			t.Fatal(err)
+		}
+		pl.SkipInvokeSend()
+		if err = pl.Invoke(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		blocking, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDReadLine})

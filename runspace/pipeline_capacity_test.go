@@ -75,6 +75,9 @@ func TestSmallPipelineQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer p.Cancel()
+		if err = p.Invoke(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		p.SetChannelTimeout(3 * time.Second)
 		msg := &messages.Message{Type: messages.MessageTypePipelineOutput}
 		if err = p.HandleMessage(msg); err != nil {

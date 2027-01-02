@@ -1,6 +1,7 @@
 package messages
 
 import (
+	"fmt"
 	"strconv"
 
 	"github.com/google/uuid"
@@ -98,13 +99,52 @@ func NewCommandMetadataRequest(runspaceID, pipelineID uuid.UUID, data []byte) *M
 	}
 }
 
+// NewSetMaxRunspaces creates a SET_MAX_RUNSPACES message (MS-PSRP 2.2.2.6).
+func NewSetMaxRunspaces(runspaceID uuid.UUID, callID int64, count int32) (*Message, error) {
+	return newRunspaceLimit(runspaceID, callID, count, MessageTypeSetMaxRunspaces)
+}
+
+// NewSetMinRunspaces creates a SET_MIN_RUNSPACES message (MS-PSRP 2.2.2.7).
+func NewSetMinRunspaces(runspaceID uuid.UUID, callID int64, count int32) (*Message, error) {
+	return newRunspaceLimit(runspaceID, callID, count, MessageTypeSetMinRunspaces)
+}
+
+func newRunspaceLimit(runspaceID uuid.UUID, callID int64, count int32, kind MessageType) (*Message, error) {
+	if count < 1 {
+		return nil, fmt.Errorf("runspace count must be positive, got %d", count)
+	}
+	const prefix = `<Obj RefId="0"><MS><I64 N="ci">`
+	middle := `</I64><I32 N="MaxRunspaces">`
+	if kind == MessageTypeSetMinRunspaces {
+		middle = `</I64><I32 N="MinRunspaces">`
+	}
+	const suffix = `</I32></MS></Obj>`
+	// Allow 20 characters for an int64 and 10 for a positive int32.
+	data := make([]byte, 0, len(prefix)+20+len(middle)+10+len(suffix))
+	data = append(data, prefix...)
+	data = strconv.AppendInt(data, callID, 10)
+	data = append(data, middle...)
+	data = strconv.AppendInt(data, int64(count), 10)
+	data = append(data, suffix...)
+	return &Message{Destination: DestinationServer, Type: kind, RunspaceID: runspaceID, Data: data}, nil
+}
+
 // NewGetAvailableRunspaces creates a GET_AVAILABLE_RUNSPACES message.
 // This message queries the server for the number of available runspaces.
 // MS-PSRP 2.2.2.11 specifies one signed 64-bit call ID and no type names.
 func NewGetAvailableRunspaces(runspaceID uuid.UUID, callID int64) *Message {
+	return newRunspaceCall(runspaceID, callID, MessageTypeGetAvailableRunspaces)
+}
+
+// NewResetRunspaceState creates a RESET_RUNSPACE_STATE message for PSRP 2.3 or later (MS-PSRP 2.2.2.31).
+func NewResetRunspaceState(runspaceID uuid.UUID, callID int64) *Message {
+	return newRunspaceCall(runspaceID, callID, MessageTypeResetRunspaceState)
+}
+
+func newRunspaceCall(runspaceID uuid.UUID, callID int64, kind MessageType) *Message {
 	return &Message{
 		Destination: DestinationServer,
-		Type:        MessageTypeGetAvailableRunspaces,
+		Type:        kind,
 		RunspaceID:  runspaceID,
 		PipelineID:  uuid.Nil,
 		Data:        integerPayload(`<Obj RefId="0"><MS><I64 N="ci">`, callID, `</I64></MS></Obj>`),

@@ -2,6 +2,7 @@ package runspace
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -10,7 +11,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/objects"
 	"github.com/smnsjas/go-psrpcore/pipeline"
+	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
 const (
@@ -86,6 +89,10 @@ type failedPoolReply struct {
 	attempts int
 }
 
+func (tr *failedPoolReply) ReadContext(ctx context.Context, data []byte) (int, error) {
+	return idlePeer{tr.mockTransport}.ReadContext(ctx, data)
+}
+
 func (tr *failedPoolReply) SendHostResponse(_ context.Context, id uuid.UUID, parts [][]byte) error {
 	if id == uuid.Nil && len(parts) > 0 {
 		tr.attempts++
@@ -105,14 +112,53 @@ func TestPoolHostReplyFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.dispatchPoolMessage(p.ctx, messages.NewRunspaceHostCall(p.ID(), payload)); err != nil {
+		if err = tr.queueMessage(messages.NewRunspaceHostCall(p.ID(), payload)); err != nil {
 			t.Fatal(err)
+		}
+		done, err := p.StartPoolReceiver()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrProtocolViolation) {
+			t.Fatalf("lost host response failure: %v", err)
 		}
 		synctest.Wait()
 		if tr.attempts != 1 || p.State() != StateBroken || len(tr.started) != 1 || <-tr.started != p.ID() {
 			t.Fatalf("replies=%d, state=%s, closes=%d", tr.attempts, p.State(), len(tr.started))
 		}
 	})
+}
+
+type failedKeyWrite struct{ quietConnectTransport }
+
+func (failedKeyWrite) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestHostReplyErrorClassification(t *testing.T) {
+	p := New(failedKeyWrite{}, uuid.New())
+	defer p.cancel()
+	p.ResumeOpened()
+	p.StartDispatchLoop()
+	call := &host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDReadLine}
+	job := hostCallJob{msg: &messages.Message{}, allowExchange: true}
+	if err := p.sendHostResponse(t.Context(), job, call, nil); !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("missing reply: %v", err)
+	}
+	bad := &host.RemoteHostResponse{ReturnValue: make(chan int)}
+	err := p.sendHostResponse(t.Context(), job, call, bad)
+	if !errors.Is(err, ErrProtocolViolation) || !errors.Is(err, serialization.ErrUnsupportedType) {
+		t.Fatalf("invalid reply: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = p.sendHostResponse(ctx, job, call, nil)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("canceled reply: %v", err)
+	}
+	protected := &host.RemoteHostResponse{ReturnValue: &objects.SecureString{}}
+	err = p.sendHostResponse(t.Context(), job, call, protected)
+	if !errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("session key send failure: %v", err)
+	}
 }
 
 func TestHostResponsePreservesCallIdentity(t *testing.T) {

@@ -693,12 +693,50 @@ func (p *Pool) StartDispatchLoop() {
 }
 
 func (p *Pool) startDispatchLoopLocked() {
-	if p.cancelDispatch != nil || p.state != StateOpened {
-		return
+	if ctx, err := p.dispatchContextLocked(); err == nil {
+		go p.dispatchLoop(ctx)
+	}
+}
+
+func (p *Pool) dispatchContextLocked() (context.Context, error) {
+	if p.state != StateOpened || p.ctx.Err() != nil {
+		return nil, ErrNotOpen
+	}
+	if p.cancelDispatch != nil {
+		return nil, fmt.Errorf("%w: pool receiver already active", ErrInvalidState)
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.cancelDispatch = cancel
-	go p.dispatchLoop(ctx)
+	return ctx, nil
+}
+
+// StartPoolReceiver reserves the pool stream and starts receiving pool messages.
+// Use it after the handshake when each pipeline has its own ReceivePipeline
+// stream. The transport must handle idle timeouts and unblock on cancellation.
+//
+// The channel receives one terminal error (nil on normal close or disconnect)
+// and then closes. Wait for completion before replacing the transport.
+func (p *Pool) StartPoolReceiver() (<-chan error, error) {
+	p.mu.Lock()
+	ctx, err := p.dispatchContextLocked()
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		p.receiveLoop(ctx, true)
+		p.mu.RLock()
+		cause := p.cleanupError
+		if !p.terminated && p.state != StateDisconnected {
+			// Parent cancellation can precede its cleanup callback.
+			cause = context.Cause(p.ctx)
+		}
+		p.mu.RUnlock()
+		done <- cause
+		close(done)
+	}()
+	return done, nil
 }
 
 // ResumeOpened sets the pool state to Opened without sending any PSRP messages.
@@ -903,8 +941,14 @@ func (r *connectReply) read(msg *messages.Message) error {
 // ReceiveApplicationPrivateData completes the shell-level Receive following
 // WSMan Connect (MS-PSRP 4.1.2). The application payload is opaque.
 func (p *Pool) ReceiveApplicationPrivateData(ctx context.Context) ([]byte, error) {
-	if p.State() != StateOpened {
+	p.mu.RLock()
+	state, receiving := p.state, p.cancelDispatch != nil
+	p.mu.RUnlock()
+	if state != StateOpened {
 		return nil, ErrNotOpen
+	}
+	if receiving {
+		return nil, fmt.Errorf("%w: pool receiver already active", ErrInvalidState)
 	}
 	ctx, cancel := p.operationContext(ctx)
 	defer cancel()
@@ -973,6 +1017,7 @@ func (p *Pool) Disconnect() error {
 	}
 	// Transition to Disconnected
 	p.setState(StateDisconnected)
+	p.closeUserEventsLocked()
 	if p.cancelDispatch != nil {
 		p.cancelDispatch()
 		p.cancelDispatch = nil
@@ -981,7 +1026,7 @@ func (p *Pool) Disconnect() error {
 	p.mu.Unlock()
 
 	p.pipelines.Range(func(_, value any) bool {
-		value.(*pipeline.Pipeline).Cancel()
+		value.(*pipeline.Pipeline).Disconnect()
 		return true
 	})
 	// Closing the transport stops the physical reader without sending a PSRP close message.
@@ -1375,6 +1420,10 @@ func (p *Pool) validateIncomingIdentity(msg *messages.Message) error {
 
 // dispatchLoop processes incoming messages and routes them to pipelines.
 func (p *Pool) dispatchLoop(ctx context.Context) {
+	p.receiveLoop(ctx, false)
+}
+
+func (p *Pool) receiveLoop(ctx context.Context, poolOnly bool) {
 	for canDispatch(p.State()) {
 		msg, err := p.receiveMessage(ctx)
 		// A detached reader may return after a new transport is installed.
@@ -1385,16 +1434,16 @@ func (p *Pool) dispatchLoop(ctx context.Context) {
 			if !canDispatch(p.State()) {
 				return
 			}
-			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && isTimeoutError(err) {
+			if !poolOnly && retryReadTimeout(err) {
 				continue
 			}
-			if p.finishCleanup(StateBroken, err, true) {
+			if p.finishCleanup(ctx, StateBroken, err, true) {
 				p.logError("[dispatch] fatal error (%T)", err)
 			}
 			return
 		}
 		if validationErr := p.validateIncomingIdentity(msg); validationErr != nil {
-			p.failProtocol(validationErr)
+			p.failProtocol(ctx, validationErr)
 			return
 		}
 		p.logf("[dispatch] received message type=0x%08X pipeline=%s", uint32(msg.Type), msg.PipelineID)
@@ -1403,19 +1452,27 @@ func (p *Pool) dispatchLoop(ctx context.Context) {
 			return
 		}
 		if msg.PipelineID != uuid.Nil {
+			if poolOnly {
+				p.failProtocol(ctx, fmt.Errorf("%w: pipeline message on pool stream", ErrProtocolViolation))
+				return
+			}
 			p.dispatchPipelineMessage(msg)
 			continue
 		}
 
 		stop, err := p.dispatchPoolMessage(ctx, msg)
 		if err != nil {
-			p.failProtocol(err)
+			p.failProtocol(ctx, err)
 			return
 		}
 		if stop {
 			return
 		}
 	}
+}
+
+func retryReadTimeout(err error) bool {
+	return !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && isTimeoutError(err)
 }
 
 func (p *Pool) dispatchPipelineMessage(msg *messages.Message) {
@@ -1445,7 +1502,7 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 		// Ignore pool-targeted state notifications (MS-PSRP 3.1.5.4.21).
 		return false, nil
 	case messages.MessageTypeUserEvent:
-		p.deliverUserEvent(msg)
+		p.deliverUserEvent(ctx, msg)
 	case messages.MessageTypePublicKeyRequest, messages.MessageTypeEncryptedSessionKey:
 		return false, p.handleSessionKey(ctx, msg)
 	case messages.MessageTypeSessionCapability:
@@ -1456,13 +1513,13 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 			ctx: ctx, msg: msg, allowExchange: true,
 			complete: func(err error) {
 				if err != nil && ctx.Err() == nil {
-					p.failProtocol(fmt.Errorf("host call failed: %w", err))
+					p.failProtocol(ctx, fmt.Errorf("host call failed: %w", err))
 				}
 			},
 		})
 
 	case messages.MessageTypeRunspacePoolState:
-		return p.handlePoolState(msg.Data)
+		return p.handlePoolState(ctx, msg.Data)
 
 	case messages.MessageTypeRunspaceAvailability:
 		reply, err := parseRunspaceAvailability(msg.Data)
@@ -1476,7 +1533,7 @@ func (p *Pool) dispatchPoolMessage(ctx context.Context, msg *messages.Message) (
 	return false, nil
 }
 
-func (p *Pool) handlePoolState(data []byte) (bool, error) {
+func (p *Pool) handlePoolState(ctx context.Context, data []byte) (bool, error) {
 	stateInfo, err := parseRunspacePoolState(data)
 	if err != nil {
 		return true, fmt.Errorf("%w: parse pool state: %w", ErrProtocolViolation, err)
@@ -1488,7 +1545,7 @@ func (p *Pool) handlePoolState(data []byte) (bool, error) {
 		}
 	case messages.RunspacePoolStateClosing:
 		p.mu.Lock()
-		if p.state == StateOpened {
+		if ctx.Err() == nil && p.state == StateOpened {
 			p.setState(StateClosing)
 		}
 		p.mu.Unlock()
@@ -1497,7 +1554,7 @@ func (p *Pool) handlePoolState(data []byte) (bool, error) {
 	case messages.RunspacePoolStateClosed:
 		// During a client-initiated close, PowerShell can send this
 		// notice before the transport acknowledgment.
-		p.finishCleanup(StateClosed, nil, true)
+		p.finishCleanup(ctx, StateClosed, nil, true)
 		return true, nil
 
 	case messages.RunspacePoolStateBroken:
@@ -1520,11 +1577,11 @@ func (p *Pool) Fail(err error) {
 
 // Only the owner of a protocol failure attempts remote teardown. A concurrent
 // explicit close remains responsible for its own transport acknowledgment.
-func (p *Pool) failProtocol(cause error) {
+func (p *Pool) failProtocol(dispatch context.Context, cause error) {
 	p.mu.RLock()
 	transport := p.transport
 	p.mu.RUnlock()
-	if !p.finishCleanup(StateBroken, cause, true) {
+	if !p.finishCleanup(dispatch, StateBroken, cause, true) {
 		return
 	}
 	if closer, ok := transport.(interface {
@@ -1541,22 +1598,21 @@ func (p *Pool) failProtocol(cause error) {
 // cleanup detaches active pipelines and publishes the terminal state before
 // canceling work or invoking user callbacks.
 func (p *Pool) cleanup(endState State, err error) {
-	p.finishCleanup(endState, err, false)
+	p.finishCleanup(context.Background(), endState, err, false)
 }
 
 // A dispatcher read ending during an explicit close leaves the terminal
 // transition to CloseRunspace, which observes the matching acknowledgment or
-// the transport's read error. Make that choice under the pool state lock.
-func (p *Pool) finishCleanup(endState State, err error, preserveClosing bool) bool {
+// the transport's read error. Check cancellation under the same lock as
+// Disconnect so a late reader or callback cannot terminate a reattached pool.
+func (p *Pool) finishCleanup(ctx context.Context, endState State, err error, preserveClosing bool) bool {
 	p.mu.Lock()
-	if p.terminated || (preserveClosing && p.clientClosing) {
+	if p.terminated || ctx.Err() != nil || (preserveClosing && p.clientClosing) {
 		p.mu.Unlock()
 		return false
 	}
 	p.terminated = true
-	if p.userEvents != nil {
-		close(p.userEvents)
-	}
+	p.closeUserEventsLocked()
 	p.cleanupError = err
 	p.setState(endState)
 	cb := p.securityCallback

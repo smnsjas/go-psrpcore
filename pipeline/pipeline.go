@@ -383,6 +383,12 @@ func (p *Pipeline) Cancel() {
 	p.Fail(context.Canceled)
 }
 
+// Disconnect ends local processing after the pool detaches. Wait reports
+// context.Canceled and the remote command remains available for reconnection.
+func (p *Pipeline) Disconnect() {
+	p.transition(StateDisconnected, context.Canceled, false)
+}
+
 // Context is canceled when the pipeline reaches a terminal state.
 func (p *Pipeline) Context() context.Context { return p.ctx }
 

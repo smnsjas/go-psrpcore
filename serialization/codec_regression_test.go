@@ -667,6 +667,8 @@ func TestEmptyRefIDAndAnonymousList(t *testing.T) {
 	}
 }
 
+const remoteOptionsType = "System.Management.Automation.RemoteStreamOptions"
+
 func TestPowerShellCommandFixture(t *testing.T) {
 	t.Parallel()
 	s := NewSerializer()
@@ -695,7 +697,7 @@ func TestPowerShellCommandFixture(t *testing.T) {
 	apartment := root["ApartmentState"].(*PSObject)
 	streamOptions := root["RemoteStreamOptions"].(*PSObject)
 	if apartment.Value != int32(0) || apartment.TypeNames[0] != "System.Threading.ApartmentState" ||
-		streamOptions.Value != int32(0) || streamOptions.TypeNames[0] != "System.Management.Automation.RemoteStreamOptions" ||
+		streamOptions.Value != int32(0) || streamOptions.TypeNames[0] != remoteOptionsType ||
 		root["AddToHistory"] != true || root["HostInfo"].(*PSObject).Members["_isHostNull"] != false {
 		t.Errorf("pipeline options = %#v", root)
 	}
@@ -727,6 +729,40 @@ func TestPowerShellCommandFixture(t *testing.T) {
 	p.ApartmentState = -1
 	if _, err := s.Serialize(p); err == nil {
 		t.Error("invalid apartment state did not fail serialization")
+	}
+}
+
+func TestPipelineOptionsAndRedirection(t *testing.T) {
+	t.Parallel()
+	s := NewSerializer()
+	defer s.Close()
+	d := NewDeserializer()
+	defer d.Close()
+	p := objects.NewPowerShell()
+	p.IsNested = true
+	p.AddCommand("a", false)
+	p.AddCommand("b", true)
+	p.Commands[1].Redirection = &objects.CommandRedirection{
+		From: 2, To: 1, Previous: 3, Error: 4, Warning: 8, Verbose: 16, Debug: 32, Information: 64,
+	}
+	for mask := 0; mask <= 15; mask++ {
+		p.RemoteStreamOptions = mask
+		data, err := s.SerializeRaw(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := decodeFixture(t, d, data)[0].(*PSObject).Members
+		options := root["RemoteStreamOptions"].(*PSObject)
+		if options.Value != int32(mask) || options.TypeNames[0] != remoteOptionsType {
+			t.Errorf("mask %d = %#v", mask, options)
+		}
+		checkRedirection(t, root)
+	}
+	for _, invalid := range []int{-1, 16} {
+		p.RemoteStreamOptions = invalid
+		if _, err := s.SerializeRaw(p); err == nil {
+			t.Errorf("accepted remote stream options %d", invalid)
+		}
 	}
 }
 
@@ -837,4 +873,26 @@ func TestPreserveCollectionTypesAndReferences(t *testing.T) {
 		t.Errorf("reencoded document lost wire type or reference: %s", reencoded)
 	}
 	verifyPreservedValues(decodeFixture(t, d, reencoded))
+}
+
+func checkRedirection(t *testing.T, root map[string]any) {
+	t.Helper()
+	inner := root["PowerShell"].(*PSObject).Members
+	cmds := inner["Cmds"].([]any)
+	if root["IsNested"] != true || inner["IsNested"] != true || len(cmds) != 2 || cmds[0].(*PSObject).Members["Cmd"] != "a" {
+		t.Fatal("pipeline nesting or command order lost")
+	}
+	second := cmds[1].(*PSObject).Members
+	if second["Cmd"] != "b" || second["IsScript"] != true {
+		t.Fatal("missing script command")
+	}
+	for field, want := range map[string]int32{
+		"MergeMyResult": 2, "MergeToResult": 1, "MergePreviousResults": 3, "MergeError": 4,
+		"MergeWarning": 8, "MergeVerbose": 16, "MergeDebug": 32, "MergeInformation": 64,
+	} {
+		enum := second[field].(*PSObject)
+		if enum.Value != want || enum.TypeNames[0] != pipelineResultType {
+			t.Errorf("%s = %#v", field, enum)
+		}
+	}
 }

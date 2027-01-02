@@ -1,6 +1,7 @@
 package host
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -30,10 +31,14 @@ func (ui *consoleUI) ScrollBufferContents(source Rectangle, dest objects.Coordin
 	return nil
 }
 
-func TestConsoleBuffer(t *testing.T) {
-	rect := &serialization.PSObject{Members: map[string]any{
+func consoleRectangle() *serialization.PSObject {
+	return &serialization.PSObject{Members: map[string]any{
 		"left": int32(1), "right": int32(2), "top": int32(3), "bottom": int32(3),
 	}}
+}
+
+func TestConsoleBuffer(t *testing.T) {
+	rect := consoleRectangle()
 	point := objects.Coordinates{X: 4, Y: 1}
 	want := CellArray{1, 2, []BufferCell{{'a', 7, 0, 0}, {'b', 1, 2, 0}}}
 	ui := &consoleUI{cells: want}
@@ -101,8 +106,35 @@ func TestScreenBufferRequiresOptIn(t *testing.T) {
 		RawUI
 	}{RawUI: &consoleUI{}}
 	h := NewCallbackHandler(&interactiveHost{NullHost: NewNullHost(), ui: &ui})
-	reply := h.HandleCall(&RemoteHostCall{MethodID: MethodIDGetBufferContents, CallID: 19})
-	if !reply.ExceptionRaised {
-		t.Error("host without a screen returned a buffer")
+	reply := h.HandleCall(&RemoteHostCall{
+		MethodID: MethodIDGetBufferContents, CallID: 19, MethodParameters: []any{consoleRectangle()},
+	})
+	if !reply.ExceptionRaised || reply.ReturnValue != errors.ErrUnsupported.Error() {
+		t.Errorf("expected an unsupported operation, got %+v", reply)
+	}
+}
+
+func TestBufferCellWireForms(t *testing.T) {
+	for _, kind := range []int32{-1, 0, 1, 2, 3} {
+		cell := BufferCell{Character: '語', ForegroundColor: 15, BackgroundColor: 0, Type: kind}
+		adapted, err := cell.PSObject()
+		if kind < 0 || kind > 2 {
+			if err == nil {
+				t.Fatal("invalid cell type accepted")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := roundTripParameters(t, cell, adapted)
+		if len(values[0].(*serialization.PSObject).Members) != 4 || len(values[1].(*serialization.PSObject).Properties) != 4 {
+			t.Fatal("expected extended host properties and adapted ordinary properties")
+		}
+		for _, value := range values {
+			if got, ok := bufferCell(value); !ok || got != cell {
+				t.Errorf("decoded cell = %+v, want %+v", got, cell)
+			}
+		}
 	}
 }

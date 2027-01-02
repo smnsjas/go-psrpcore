@@ -47,7 +47,7 @@ func (p *Pool) ExchangeSessionKey(ctx context.Context) error {
 		return err
 	}
 	p.mu.RLock()
-	active := p.state == StateOpened && p.dispatchLoopStarted
+	active := p.state == StateOpened && p.cancelDispatch != nil
 	p.mu.RUnlock()
 	if !active {
 		return ErrNotOpen
@@ -141,6 +141,12 @@ func (p *Pool) expireSessionKey() {
 
 func (p *Pool) handleSessionKey(_ context.Context, msg *messages.Message) error {
 	if msg.Type == messages.MessageTypePublicKeyRequest {
+		d := serialization.NewDeserializer()
+		defer d.Close()
+		values, err := d.Deserialize(msg.Data)
+		if err != nil || len(values) != 1 || values[0] != "" {
+			return fmt.Errorf("%w: expected an empty string in PUBLIC_KEY_REQUEST", ErrProtocolViolation)
+		}
 		p.startExchange()
 		return nil
 	}

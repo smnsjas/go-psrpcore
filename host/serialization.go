@@ -80,9 +80,9 @@ func EncodeRemoteHostCall(call *RemoteHostCall) ([]byte, error) {
 	}
 	s := serialization.NewSerializer()
 	defer s.Close()
-	params := call.MethodParameters
-	if params == nil {
-		params = []any{}
+	params, err := encodeParameters(call.MethodParameters, 0)
+	if err != nil {
+		return nil, err
 	}
 	return s.SerializeRaw(hostMessage(call.CallID, call.MethodID, parametersField, params))
 }
@@ -156,9 +156,13 @@ func EncodeRemoteHostResponseWithEncryption(
 			value = id
 		}
 	}
+	encoded, err := encodeParameter(value, 0)
+	if err != nil {
+		return nil, err
+	}
 	s := serialization.NewSerializerWithEncryption(provider)
 	defer s.Close()
-	return s.SerializeRaw(hostMessage(response.CallID, response.MethodID, field, value))
+	return s.SerializeRaw(hostMessage(response.CallID, response.MethodID, field, encoded))
 }
 
 // DecodeRemoteHostResponse decodes one unprotected response.

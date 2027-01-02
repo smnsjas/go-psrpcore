@@ -157,10 +157,8 @@ func TestPoolCloseCompletesHooksAndPreservesFailure(t *testing.T) {
 					t.Fatalf("Close returned before the transport operation: %v", err)
 				}
 				failure := io.ErrClosedPipe
-				wantState := StateClosed
 				if name == dispatchFailure {
-					wantState = StateBroken
-					pool.handleTransportError(failure)
+					pool.Fail(failure)
 				} else {
 					tr.result <- failure
 				}
@@ -170,8 +168,8 @@ func TestPoolCloseCompletesHooksAndPreservesFailure(t *testing.T) {
 				if pl.State() != pipeline.StateFailed || !errors.Is(pl.Wait(), failure) {
 					t.Fatalf("pipeline state = %s, error = %v", pl.State(), pl.Wait())
 				}
-				assertTerminalNotification(t, hookStates, wantState)
-				assertTerminalNotification(t, securityStates, wantState)
+				assertTerminalNotification(t, hookStates, StateBroken)
+				assertTerminalNotification(t, securityStates, StateBroken)
 				if tr.writeBuf.Len() != 0 || len(pool.GetActivePipelineIDs()) != 0 {
 					t.Fatal("Close sent a PSRP payload or left pipelines registered")
 				}
@@ -271,8 +269,12 @@ func TestPoolCloseOwnsEOFAtAcknowledgmentBoundary(t *testing.T) {
 				defer func() { _ = peer.Close() }()
 				peerResult <- receiveCloseRequest(peer, tt.ack)
 			}()
-			if err := pool.Close(ctx); !errors.Is(err, tt.want) || pool.State() != StateClosed {
-				t.Fatalf("Close = %v, state = %s, want %v and Closed", err, pool.State(), tt.want)
+			wantState := StateBroken
+			if tt.ack {
+				wantState = StateClosed
+			}
+			if err := pool.Close(ctx); !errors.Is(err, tt.want) || pool.State() != wantState {
+				t.Fatalf("Close = %v, state = %s, want %v and %s", err, pool.State(), tt.want, wantState)
 			}
 			select {
 			case err := <-peerResult:
@@ -312,8 +314,8 @@ func TestConnectWriteFailureExitsWithoutDispatcher(t *testing.T) {
 	if err := pool.Connect(t.Context()); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("Connect = %v, want %v", err, io.ErrClosedPipe)
 	}
-	if pool.State() != StateBroken || pool.dispatchLoopStarted {
-		t.Fatalf("failed Connect left state %s and dispatch=%t", pool.State(), pool.dispatchLoopStarted)
+	if pool.State() != StateBroken || pool.cancelDispatch != nil {
+		t.Fatalf("failed Connect left state %s and dispatch=%t", pool.State(), pool.cancelDispatch != nil)
 	}
 	if err := pool.Close(t.Context()); err != nil {
 		t.Fatal(err)

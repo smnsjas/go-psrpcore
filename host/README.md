@@ -12,6 +12,13 @@ Embed the default host and override the UI methods your application supports.
 This example takes a prepared line of input. A real UI should avoid placing
 passwords in ordinary strings or logging prompt data.
 
+Identify the remote endpoint using trusted connection information before
+requesting input. The server controls the caption and message. Implement
+`host.PromptGuard` on the host to display a local warning or refuse an
+interaction before the default handler reads input. Returning an error
+prevents the read and sends a generic failure when the call requires a reply.
+Custom `HandleHostCall` implementations must apply their own prompt policy.
+
 ```go
 type localHost struct {
     *host.NullHost
@@ -61,6 +68,13 @@ A call contains `ci` (Int64), `mi` (method enum) and `mp` (list).
 A reply echoes `ci` and `mi` and carries `mr` for the result or `me` for a
 sanitized exception record. A call with ID `-100` needs no reply.
 Each message is one raw CLIXML object.
+
+For host-specific parameters use `[]host.TypedValue` for lists and
+collections and `map[string]host.TypedValue` for object dictionaries.
+Each element carries its .NET type name and value. Use
+`serialization.Dictionary` for other key types, `host.Array` for flattened
+multidimensional arrays and `host.Object` for non-null extended properties.
+An ordinary CLIXML list retains its original element representation.
 
 [Secure prompts](../docs/session-key-implementation-guide.md) require
 a session key. See [the local peer tests](../cmd/internal/psrpcli/host_interop_test.go)

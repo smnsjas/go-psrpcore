@@ -2,6 +2,7 @@ package serialization
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -189,6 +190,8 @@ func TestRecordInvocation(t *testing.T) {
 	info := &objects.InvocationInfo{
 		MyCommand: "Test-Record", ScriptLineNumber: 7, HistoryID: 1 << 34,
 		BoundParameters: map[string]any{"id": 42}, UnboundArguments: []any{true},
+		CommandOrigin: 1, ExpectingInput: true, PipelineLength: 3, PipelinePosition: 2,
+		PipelineIterationInfo: []int{2, 3},
 	}
 	record := &objects.ErrorRecord{InvocationInfo: info, PipelineIterationInfo: []int{2, 3}}
 	s := NewSerializer()
@@ -212,10 +215,40 @@ func TestRecordInvocation(t *testing.T) {
 		if r == record {
 			flag, iterations = extendedFlag, "PipelineIterationInfo"
 		}
+		checkInvocationState(t, o, r, iterations)
 		if o.Members[flag] != true || o.Members[iterations] == nil || o.Members["InvocationInfo_InvocationName"] != info.MyCommand ||
 			o.Members["InvocationInfo_HistoryId"] != info.HistoryID || o.Members["InvocationInfo_ScriptLineNumber"] != int32(7) ||
 			o.Members["InvocationInfo_BoundParameters"] == nil || o.Members["InvocationInfo_UnboundArguments"] == nil {
 			t.Errorf("incomplete invocation for %T", r)
+		}
+	}
+	info.CommandOrigin = 0
+	o := roundTripRecord(t, record)
+	if origin := o.Members["InvocationInfo_CommandOrigin"].(*PSObject); origin.Value != int32(0) || origin.ToString != "Runspace" {
+		t.Fatal("missing runspace origin")
+	}
+}
+
+func TestErrorCategoryValues(t *testing.T) {
+	t.Parallel()
+	// MS-PSRP 2.2.3.9 lists values 0 through 22 and 25. Preserve the
+	// additional categories exposed by PowerShell at their assigned indices.
+	for want, category := range []objects.ErrorCategory{
+		objects.ErrorCategoryNotSpecified, objects.ErrorCategoryOpenError, objects.ErrorCategoryCloseError,
+		objects.ErrorCategoryDeviceError, objects.ErrorCategoryDeadlockDetected, objects.ErrorCategoryInvalidArgument,
+		objects.ErrorCategoryInvalidData, objects.ErrorCategoryInvalidOperation, objects.ErrorCategoryInvalidResult,
+		objects.ErrorCategoryInvalidType, objects.ErrorCategoryMetadataError, objects.ErrorCategoryNotImplemented,
+		objects.ErrorCategoryNotInstalled, objects.ErrorCategoryObjectNotFound, objects.ErrorCategoryOperationStopped,
+		objects.ErrorCategoryOperationTimeout, objects.ErrorCategorySyntaxError, objects.ErrorCategoryParserError,
+		objects.ErrorCategoryPermissionDenied, objects.ErrorCategoryResourceBusy, objects.ErrorCategoryResourceExists,
+		objects.ErrorCategoryResourceUnavailable, objects.ErrorCategoryReadError, objects.ErrorCategoryWriteError,
+		objects.ErrorCategoryFromStdErr, objects.ErrorCategorySecurityError, objects.ErrorCategoryProtocolError,
+		objects.ErrorCategoryConnectionError, objects.ErrorCategoryAuthenticationError, objects.ErrorCategoryLimitsExceeded,
+		objects.ErrorCategoryQuotaExceeded, objects.ErrorCategoryNotEnabled,
+	} {
+		record := objects.ErrorRecord{CategoryInfo: objects.CategoryInfo{Category: category}}
+		if got := roundTripRecord(t, record).Members["ErrorCategory_Category"]; got != int32(want) {
+			t.Errorf("category %d encoded as %v", want, got)
 		}
 	}
 }
@@ -228,5 +261,20 @@ func TestRecordCyclicException(t *testing.T) {
 	r.Exception.InnerException = &r.Exception
 	if _, err := s.SerializeRaw(&r); !errors.Is(err, ErrMaxRecursionDepth) {
 		t.Fatalf("cycle: %v", err)
+	}
+}
+
+func checkInvocationState(t *testing.T, o *PSObject, r any, iterations string) {
+	t.Helper()
+	origin := o.Members["InvocationInfo_CommandOrigin"].(*PSObject)
+	if origin.Value != int32(1) || origin.ToString != "Internal" ||
+		o.Members["InvocationInfo_ExpectingInput"] != true || o.Members["InvocationInfo_PipelineLength"] != int32(3) ||
+		o.Members["InvocationInfo_PipelinePosition"] != int32(2) {
+		t.Errorf("wrong invocation state for %T", r)
+	}
+	for _, key := range []string{iterations, "InvocationInfo_PipelineIterationInfo"} {
+		if !reflect.DeepEqual(o.Members[key], []any{int32(2), int32(3)}) {
+			t.Errorf("%T %s = %#v", r, key, o.Members[key])
+		}
 	}
 }

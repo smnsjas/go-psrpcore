@@ -6,6 +6,7 @@ run:
 linters:
   default: standard
   enable:
+    - depguard
     - revive
     - gosec
     - gocyclo
@@ -15,6 +16,14 @@ linters:
     - lll
     - unparam
   settings:
+    depguard:
+      rules:
+        core-boundary:
+          deny:
+            - pkg: github.com/smnsjas/go-psrp$
+              desc: Keep the core independent of the remote client.
+            - pkg: github.com/smnsjas/go-psrp/
+              desc: Pass an interface to core instead of importing a transport implementation.
     govet:
       enable: [shadow]
     gocyclo:

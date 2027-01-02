@@ -2,6 +2,7 @@ package runspace
 
 import (
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -71,6 +72,49 @@ func TestOneWayCallWithPositiveID(t *testing.T) {
 	}
 }
 
+func adoptHostPipeline(t *testing.T, pool *Pool) *pipeline.Pipeline {
+	t.Helper()
+	pl := pipeline.NewWithID(pool, pool.ID(), uuid.New())
+	if err := pool.AdoptPipeline(pl); err != nil {
+		t.Fatal(err)
+	}
+	return pl
+}
+
+type failedPoolReply struct {
+	*remoteCloseTransport
+	attempts int
+}
+
+func (tr *failedPoolReply) SendHostResponse(_ context.Context, id uuid.UUID, parts [][]byte) error {
+	if id == uuid.Nil && len(parts) > 0 {
+		tr.attempts++
+	}
+	return io.ErrClosedPipe
+}
+
+func TestPoolHostReplyFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &failedPoolReply{remoteCloseTransport: &remoteCloseTransport{
+			newMockTransport(), make(chan uuid.UUID, 2), make(chan error, 1),
+		}}
+		tr.result <- nil
+		p := New(tr, uuid.New())
+		p.ResumeOpened()
+		payload, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDGetName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.dispatchPoolMessage(p.ctx, messages.NewRunspaceHostCall(p.ID(), payload)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if tr.attempts != 1 || p.State() != StateBroken || len(tr.started) != 1 || <-tr.started != p.ID() {
+			t.Fatalf("replies=%d, state=%s, closes=%d", tr.attempts, p.State(), len(tr.started))
+		}
+	})
+}
+
 func TestHostResponsePreservesCallIdentity(t *testing.T) {
 	tr := newMockTransport()
 	pool := New(tr, uuid.New())
@@ -78,7 +122,8 @@ func TestHostResponsePreservesCallIdentity(t *testing.T) {
 	pool.ResumeOpened()
 	call := &host.RemoteHostCall{CallID: 1<<40 + 7, MethodID: host.MethodIDReadLine}
 	response := &host.RemoteHostResponse{CallID: 1, MethodID: host.MethodIDGetName, ReturnValue: "answer"}
-	for _, id := range []uuid.UUID{uuid.Nil, uuid.New()} {
+	pl := adoptHostPipeline(t, pool)
+	for _, id := range []uuid.UUID{uuid.Nil, pl.ID()} {
 		job := hostCallJob{msg: &messages.Message{PipelineID: id}}
 		if err := pool.sendHostResponse(t.Context(), job, call, response); err != nil {
 			t.Fatal(err)
@@ -100,6 +145,25 @@ func TestHostResponsePreservesCallIdentity(t *testing.T) {
 		}
 		if response.CallID != 1 || response.MethodID != host.MethodIDGetName {
 			t.Fatal("mutated callback response")
+		}
+	}
+}
+
+func TestStoppingPipelineDropsHostResponse(t *testing.T) {
+	tr := newMockTransport()
+	pool := New(tr, uuid.New())
+	defer pool.cleanup(StateClosed, nil)
+	pool.ResumeOpened()
+	pl := adoptHostPipeline(t, pool)
+	call := &host.RemoteHostCall{CallID: 12, MethodID: host.MethodIDReadLine}
+	for _, state := range []messages.PipelineState{messages.PipelineStateStopping, messages.PipelineStateStopped} {
+		if err := pl.HandleMessage(messages.NewPipelineState(pool.ID(), pl.ID(), state, nil)); err != nil {
+			t.Fatal(err)
+		}
+		job := hostCallJob{msg: &messages.Message{PipelineID: pl.ID()}}
+		reply := &host.RemoteHostResponse{ReturnValue: "late reply"}
+		if err := pool.sendHostResponse(t.Context(), job, call, reply); err != nil || tr.writeBuf.Len() != 0 {
+			t.Fatalf("sent host reply after stop: %v", err)
 		}
 	}
 }

@@ -17,7 +17,12 @@ import (
 	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
-const commandTypeField = "CommandType"
+const (
+	commandTypeField  = "CommandType"
+	argumentListField = "ArgumentList"
+	metadataName      = "Name"
+	metadataNamespace = "Namespace"
+)
 
 func TestGetCommandMetadata(t *testing.T) {
 	t.Run("default capacity", func(t *testing.T) { testGetCommandMetadata(t, 0) })
@@ -91,11 +96,11 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 	if err != nil {
 		return err
 	}
-	names, ok := psProperty[[]any](obj, "Name")
+	names, ok := psProperty[[]any](obj, metadataName)
 	if !ok || len(names) != 1 || names[0] != pattern {
 		return fmt.Errorf("unexpected metadata search patterns: %v", names)
 	}
-	for _, name := range []string{commandTypeField, "Namespace", "ArgumentList"} {
+	for _, name := range []string{commandTypeField, metadataNamespace, argumentListField} {
 		if _, ok := obj.Get(name); !ok {
 			return fmt.Errorf("metadata request missing %s", name)
 		}
@@ -133,13 +138,59 @@ func emitMetadataReply(ctx context.Context, server net.Conn, poolID uuid.UUID, p
 
 func TestMalformedCommandMetadata(t *testing.T) {
 	for field, value := range map[string]any{
-		"HelpUri":    false,
-		"OutputType": []any{int32(42)},
-		"Parameters": map[string]any{"Id": &serialization.PSObject{Members: map[string]any{"Aliases": true}}},
+		metadataNamespace:     true,
+		"ResolvedCommandName": int32(1),
+		"HelpUri":             false,
+		"OutputType":          []any{int32(42)},
+		"Parameters":          map[string]any{"Id": &serialization.PSObject{Members: map[string]any{"Aliases": true}}},
 	} {
-		obj := &serialization.PSObject{Members: map[string]any{"Name": "Get-Item", commandTypeField: int32(8), field: value}}
+		obj := &serialization.PSObject{Members: map[string]any{metadataName: "Get-Item", commandTypeField: int32(8), field: value}}
 		if _, err := parseCommandMetadata(obj); !errors.Is(err, ErrProtocolViolation) {
 			t.Errorf("invalid %s returned %v", field, err)
+		}
+	}
+	for field, value := range map[string]any{
+		metadataName: "Different", "ParameterType": false, "IsDynamic": "False", "SwitchParameter": int32(0),
+	} {
+		param := &serialization.PSObject{Properties: map[string]any{field: value}}
+		if _, err := parseParameterMetadata("Id", param); !errors.Is(err, ErrProtocolViolation) {
+			t.Errorf("invalid parameter %s returned %v", field, err)
+		}
+	}
+}
+
+func TestMetadataQueryFields(t *testing.T) {
+	const getPattern, setPattern, namespacePattern, argValue = "Get-*", "Set-*", "Module*", "item"
+	ser := serialization.NewSerializer()
+	defer ser.Close()
+	for _, tc := range []struct {
+		query             MetadataQuery
+		mask              int32
+		names, namespaces []any
+		args              any
+	}{
+		{MetadataQuery{}, 511, []any{"*"}, []any{}, nil},
+		{MetadataQuery{CommandType: new(int32(0)), Arguments: []any{}}, 0, []any{"*"}, []any{}, []any{}},
+		{MetadataQuery{
+			Names: []string{getPattern, setPattern}, Namespaces: []string{namespacePattern},
+			CommandType: new(int32(-1)), Arguments: []any{int32(8), argValue, nil},
+		}, -1, []any{getPattern, setPattern}, []any{namespacePattern}, []any{int32(8), argValue, nil}},
+	} {
+		data, err := ser.SerializeRaw(tc.query.request())
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj, err := decodeMetadataObject(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind, ok := psProperty[*serialization.PSObject](obj, commandTypeField); !ok || kind.Value != tc.mask {
+			t.Fatalf("want command mask %d in %s", tc.mask, data)
+		}
+		for key, want := range map[string]any{metadataName: tc.names, metadataNamespace: tc.namespaces, argumentListField: tc.args} {
+			if got, ok := obj.Get(key); !ok || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s = %#v, want %#v", key, got, want)
+			}
 		}
 	}
 }

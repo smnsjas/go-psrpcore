@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -35,6 +36,49 @@ func (h *interactiveHost) PushRunspace(v any) error        { h.runspace = v; ret
 func (h *interactiveHost) PopRunspace() error              { h.runspace = nil; return nil }
 func (h *interactiveHost) IsRunspacePushed() (bool, error) { return h.runspace != nil, nil }
 func (h *interactiveHost) GetRunspace() (any, error)       { return h.runspace, nil }
+
+type guardedHost struct {
+	*interactiveHost
+	method MethodID
+	deny   bool
+}
+
+func (h *guardedHost) BeforeRemotePrompt(_ context.Context, method MethodID) error {
+	h.method = method
+	if h.deny {
+		return errors.New("local policy details")
+	}
+	return nil
+}
+
+func TestRemotePromptGuard(t *testing.T) {
+	h := &guardedHost{interactiveHost: &interactiveHost{NullHost: NewNullHost(), ui: &NullHostUI{}}, deny: true}
+	handler := NewCallbackHandler(h)
+	for _, method := range []MethodID{
+		MethodIDEnterNestedPrompt, MethodIDReadLine, MethodIDReadLineAsSecureString, MethodIDPrompt,
+		MethodIDPromptForCredential1, MethodIDPromptForCredential2, MethodIDPromptForChoice,
+		MethodIDPromptForChoiceMultipleSelection, MethodIDReadKey,
+	} {
+		got := handler.HandleCall(&RemoteHostCall{CallID: 5, MethodID: method})
+		if h.method != method || !got.ExceptionRaised || got.ReturnValue != nil || len(h.events) != 0 {
+			t.Errorf("failed to refuse %s before interaction", method)
+		}
+		if method == MethodIDReadLine {
+			data, err := EncodeRemoteHostResponse(got)
+			if err != nil || !bytes.Contains(data, []byte(`N="me"`)) || bytes.Contains(data, []byte("local policy")) {
+				t.Fatalf("expected sanitized exception: %v", err)
+			}
+		}
+	}
+	h.deny = false
+	if handler.HandleCall(&RemoteHostCall{MethodID: MethodIDReadLine}).ExceptionRaised || h.method != MethodIDReadLine {
+		t.Fatal("allowed read failed")
+	}
+	handler.HandleCall(&RemoteHostCall{MethodID: MethodIDGetName})
+	if h.method != MethodIDReadLine {
+		t.Fatal("guard called for host identity")
+	}
+}
 
 func TestOptionalHostCalls(t *testing.T) {
 	h := &interactiveHost{NullHost: NewNullHost(), ui: &consoleUI{}}

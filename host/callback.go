@@ -227,6 +227,23 @@ type CallbackHandler struct {
 	host Host
 }
 
+// PromptGuard lets a Host identify the remote source in a trusted local UI
+// and decline interaction before the default handler calls a prompt or reads
+// input. The method receives no server-supplied prompt text.
+type PromptGuard interface {
+	BeforeRemotePrompt(context.Context, MethodID) error
+}
+
+func (m MethodID) prompts() bool {
+	switch m {
+	case MethodIDReadLine, MethodIDReadLineAsSecureString, MethodIDPrompt,
+		MethodIDPromptForCredential1, MethodIDPromptForCredential2, MethodIDPromptForChoice,
+		MethodIDPromptForChoiceMultipleSelection, MethodIDReadKey, MethodIDEnterNestedPrompt:
+		return true
+	}
+	return false
+}
+
 // NewCallbackHandler creates a new callback handler with the given host.
 func NewCallbackHandler(host Host) *CallbackHandler {
 	return &CallbackHandler{
@@ -247,6 +264,12 @@ func (h *CallbackHandler) HandleCallContext(ctx context.Context, call *RemoteHos
 		MethodID:        call.MethodID,
 		CallID:          call.CallID,
 		ExceptionRaised: false,
+	}
+	if guard, ok := h.host.(PromptGuard); ok && call.MethodID.prompts() {
+		if err := guard.BeforeRemotePrompt(ctx, call.MethodID); err != nil {
+			response.ExceptionRaised = true
+			return response
+		}
 	}
 
 	// Dispatch to appropriate method
@@ -352,6 +375,10 @@ func convertToFieldDescriptions(param interface{}) ([]FieldDescription, error) {
 // PowerShell serializes the private lower-camel-case fields for prompt
 // descriptors. Also accept adapted CLR properties from programmatic callers.
 func descriptionFields(obj any) (map[string]any, error) {
+	// Accept MS-PSRP list envelopes as well as PowerShell's unwrapped items.
+	if typ, ok := field[string](obj, "T"); ok && typ != "" {
+		obj, _ = field[any](obj, "V")
+	}
 	switch v := obj.(type) {
 	case *serialization.PSObject:
 		if v != nil {

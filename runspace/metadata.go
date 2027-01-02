@@ -3,6 +3,7 @@ package runspace
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/messages"
@@ -11,27 +12,55 @@ import (
 	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
+// MetadataQuery selects commands by wildcard names, namespaces and a signed
+// CommandTypes mask. A nil mask requests all types. Arguments select dynamic
+// parameters on the remote command.
+type MetadataQuery struct {
+	Names       []string
+	Namespaces  []string
+	CommandType *int32
+	Arguments   []any
+}
+
 // GetCommandMetadata returns metadata for the given command name patterns.
 // An empty list requests all commands available on the remote server.
-func (p *Pool) GetCommandMetadata(ctx context.Context, names []string) (result []*objects.CommandMetadata, err error) {
+func (p *Pool) GetCommandMetadata(ctx context.Context, names []string) ([]*objects.CommandMetadata, error) {
+	return p.QueryCommandMetadata(ctx, MetadataQuery{Names: names})
+}
+
+func (q MetadataQuery) request() *serialization.PSObject {
+	kind := &serialization.PSRPEnum{
+		Type: "System.Management.Automation.CommandTypes", Value: 511, ToString: "All",
+	}
+	if q.CommandType != nil {
+		kind.Value = *q.CommandType
+		kind.ToString = strconv.FormatInt(int64(kind.Value), 10)
+	}
+	if len(q.Names) == 0 {
+		q.Names = []string{"*"}
+	}
+	if q.Namespaces == nil {
+		q.Namespaces = []string{}
+	}
+	var args any
+	if q.Arguments != nil {
+		args = q.Arguments
+	}
+	return &serialization.PSObject{Members: map[string]any{
+		"Name": q.Names, "CommandType": kind,
+		"Namespace": q.Namespaces, "ArgumentList": args,
+	}}
+}
+
+// QueryCommandMetadata returns matching metadata on a dedicated pipeline.
+func (p *Pool) QueryCommandMetadata(
+	ctx context.Context, query MetadataQuery,
+) (result []*objects.CommandMetadata, err error) {
 	ctx, cancel := p.operationContext(ctx)
 	defer cancel()
-	request := &serialization.PSObject{Members: map[string]any{
-		"Name": names,
-		"CommandType": &serialization.PSRPEnum{
-			Type:     "System.Management.Automation.CommandTypes",
-			Value:    511,
-			ToString: "All",
-		},
-		"Namespace":    []string{},
-		"ArgumentList": nil,
-	}}
-	if len(names) == 0 {
-		request.Members["Name"] = []string{"*"}
-	}
-	ser := serialization.NewSerializer()
+	ser := serialization.NewSerializerWithEncryption(p.EncryptionProvider())
 	defer ser.Close()
-	data, err := ser.SerializeRaw(request)
+	data, err := ser.SerializeRaw(query.request())
 	if err != nil {
 		return nil, fmt.Errorf("serialize metadata request: %w", err)
 	}
@@ -199,8 +228,12 @@ func parseCommandMetadata(obj *serialization.PSObject) (*objects.CommandMetadata
 		return nil, fmt.Errorf("%w: invalid command type for %s", ErrProtocolViolation, name)
 	}
 	meta := &objects.CommandMetadata{Name: name, CommandType: int(kind)}
-	meta.Namespace, _ = psProperty[string](obj, "Namespace")
-	meta.ResolvedCommandName, _ = psProperty[string](obj, "ResolvedCommandName")
+	if err := metadataField(obj, "Namespace", &meta.Namespace); err != nil {
+		return nil, err
+	}
+	if err := metadataField(obj, "ResolvedCommandName", &meta.ResolvedCommandName); err != nil {
+		return nil, err
+	}
 	if value, _ := obj.Get("HelpUri"); value != nil {
 		uri, ok := value.(string)
 		if !ok {
@@ -242,12 +275,33 @@ func parseParameterMetadata(name string, raw any) (objects.ParameterMetadata, er
 		return result, fmt.Errorf("%w: parameter name does not match dictionary key %q", ErrProtocolViolation, name)
 	}
 	result.Name = name
-	result.Type, _ = psProperty[string](param, "ParameterType")
-	result.SwitchParameter, _ = psProperty[bool](param, "SwitchParameter")
-	result.IsDynamic, _ = psProperty[bool](param, "IsDynamic")
+	if err := metadataField(param, "ParameterType", &result.Type); err != nil {
+		return result, err
+	}
+	if err := metadataField(param, "SwitchParameter", &result.SwitchParameter); err != nil {
+		return result, err
+	}
+	if err := metadataField(param, "IsDynamic", &result.IsDynamic); err != nil {
+		return result, err
+	}
 	var err error
 	result.Aliases, err = metadataStrings(param, "Aliases")
 	return result, err
+}
+
+// A peer may omit optional fields. A malformed value must not silently become
+// an empty string or false.
+func metadataField[T string | bool](obj *serialization.PSObject, field string, dest *T) error {
+	raw, present := obj.Get(field)
+	if !present || raw == nil {
+		return nil
+	}
+	value, ok := raw.(T)
+	if !ok {
+		return fmt.Errorf("%w: %s has type %T", ErrProtocolViolation, field, raw)
+	}
+	*dest = value
+	return nil
 }
 
 // Missing and null lists remain nil. A present empty list stays distinct.

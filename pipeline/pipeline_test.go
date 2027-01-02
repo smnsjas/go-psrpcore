@@ -854,3 +854,117 @@ func TestPipelineMessagesOwnSerializedBytes(t *testing.T) {
 		t.Fatal("message retained a pooled serializer buffer")
 	}
 }
+
+type versionTransport struct {
+	mockTransport
+	version string
+}
+
+func (tr *versionTransport) ServerProtocolVersion() string { return tr.version }
+
+func TestInformationProtocolVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		allowed bool
+	}{
+		{"", true}, // A resumed transport may lack version information.
+		{"2.2", false},
+		{"2.02", false},
+		{"2.2.0.0", false},
+		{"2.3", true},
+		{"2.03", true},
+		{"2.10", true},
+	} {
+		tr := &versionTransport{version: tc.version}
+		p := NewWithID(tr, uuid.New(), uuid.New())
+		t.Cleanup(p.Cancel)
+		msg := &messages.Message{Type: messages.MessageTypeInformationRecord, PipelineID: p.ID()}
+		if err := p.HandleMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+		if tc.allowed {
+			if len(p.Information()) != 1 || p.State() != StateRunning {
+				t.Fatalf("version %q dropped information", tc.version)
+			}
+		} else if len(p.Information()) != 0 || p.Wait() == nil || len(tr.signaled) != 1 {
+			t.Fatalf("version %q accepted information or failed to signal", tc.version)
+		}
+	}
+}
+
+func TestPipelineHostResponseFailureStopsCommand(t *testing.T) {
+	tr := &mockTransport{err: errors.New("reply failed")}
+	p := NewWithID(tr, uuid.New(), uuid.New())
+	defer p.Cancel()
+	data, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 5, MethodID: host.MethodIDReadLine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.HandleMessage(messages.NewPipelineHostCall(p.runspaceID, p.ID(), data)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); !errors.Is(err, tr.err) || p.State() != StateFailed || len(tr.signaled) != 1 || tr.signaled[0] != p.ID() {
+		t.Fatalf("state=%s signals=%v err=%v", p.State(), tr.signaled, err)
+	}
+}
+
+func TestNeedsRemoteStop(t *testing.T) {
+	// A local error can have exactly the same text as a remote failure.
+	const failureText = "pipeline failed on server"
+	local := NewWithID(&mockTransport{}, uuid.New(), uuid.New())
+	if local.NeedsRemoteStop() {
+		t.Fatal("running command requested cleanup")
+	}
+	local.Fail(errors.New(failureText))
+	if !local.NeedsRemoteStop() {
+		t.Fatal("local failure did not request a stop")
+	}
+
+	peer := NewWithID(&mockTransport{}, uuid.New(), uuid.New())
+	failed := messages.NewPipelineState(peer.runspaceID, peer.ID(), messages.PipelineStateFailed, nil)
+	if err := peer.HandleMessage(failed); err != nil {
+		t.Fatal(err)
+	}
+	peer.Cancel()
+	if err := peer.Wait(); err == nil || err.Error() != failureText || peer.NeedsRemoteStop() {
+		t.Fatalf("server failure = %v, needs stop=%t", err, peer.NeedsRemoteStop())
+	}
+
+	tr := &mockTransport{signalErr: context.DeadlineExceeded}
+	unconfirmed := NewWithID(tr, uuid.New(), uuid.New())
+	if err := unconfirmed.Stop(t.Context()); !errors.Is(err, tr.signalErr) || !unconfirmed.NeedsRemoteStop() {
+		t.Fatalf("signal failure = %v, needs stop=%t", err, unconfirmed.NeedsRemoteStop())
+	}
+}
+
+type racingStopTransport struct {
+	mockTransport
+	ack chan struct{}
+}
+
+func (tr *racingStopTransport) SignalPipeline(_ context.Context, id uuid.UUID) error {
+	// Model an acknowledgment already read from the wire when Cancel wins.
+	<-tr.ack
+	return tr.mockTransport.SignalPipeline(context.Background(), id)
+}
+
+func TestRemoteStopRacingCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &racingStopTransport{ack: make(chan struct{})}
+		p := NewWithID(tr, uuid.New(), uuid.New())
+		result := make(chan error, 1)
+		go func() { result <- p.Stop(t.Context()) }()
+		synctest.Wait()
+		p.Cancel()
+		if p.NeedsRemoteStop() {
+			t.Error("cleanup raced a pending stop")
+		}
+		close(tr.ack)
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		if p.NeedsRemoteStop() || len(tr.signaled) != 1 || !errors.Is(p.Wait(), context.Canceled) {
+			t.Fatal("acknowledgment lost or original cancellation overwritten")
+		}
+	})
+}

@@ -25,6 +25,16 @@ type Command struct {
 	UseLocalScopeSet bool   // Set to request an explicit false instead of the default scope.
 	MergeMyResult    string // "None", "Error", or "All"; selected streams merge into output.
 	Parameters       []CommandParameter
+	Redirection      *CommandRedirection // When set, overrides the MergeMyResult preset.
+}
+
+// CommandRedirection carries the signed PipelineResultTypes values supplied
+// by the higher layer. From and To are the legacy MergeMyResult and
+// MergeToResult fields. Previous controls MergePreviousResults. Use values
+// supported by the peer, since PowerShell versions differ from MS-PSRP 2.2.3.31.
+type CommandRedirection struct {
+	From, To, Previous                          int32
+	Error, Warning, Verbose, Debug, Information int32
 }
 
 // PowerShell represents a pipeline of commands to be executed.

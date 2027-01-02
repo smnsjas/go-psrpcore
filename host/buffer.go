@@ -115,11 +115,58 @@ const (
 
 func bufferCell(v any) (BufferCell, bool) {
 	char, a := field[serialization.Char](v, cellChar)
-	fg, b := field[int32](v, cellForeground)
-	bg, c := field[int32](v, cellBackground)
+	fg, b := cellColor(v, cellForeground)
+	bg, c := cellColor(v, cellBackground)
 	kind, d := field[int32](v, cellType)
+	if enum, ok := field[*serialization.PSObject](v, cellType); ok && enum != nil {
+		kind, d = enum.Value.(int32)
+	}
 	cell := BufferCell{char, fg, bg, kind}
 	return cell, a && b && c && d && cell.valid()
+}
+
+const consoleColorType = "System.ConsoleColor"
+
+func cellColor(v any, name string) (int32, bool) {
+	if value, ok := field[int32](v, name); ok {
+		return value, true
+	}
+	color, ok := field[*serialization.PSObject](v, name)
+	if typ, found := field[string](color, "T"); !ok || !found || typ != consoleColorType {
+		return 0, false
+	}
+	return field[int32](color, "V")
+}
+
+// PSObject returns the adapted BufferCell properties for ordinary CLIXML
+// (MS-PSRP 2.2.3.28). Host method calls use extended properties instead.
+func (c BufferCell) PSObject() (*serialization.PSObject, error) {
+	if !c.valid() {
+		return nil, errArguments
+	}
+	color := func(v int32) *serialization.PSObject {
+		return &serialization.PSObject{Members: map[string]any{"T": consoleColorType, "V": v}}
+	}
+	names := [...]string{"Complete", "Leading", "Trailing"}
+	return &serialization.PSObject{
+		TypeNames: []string{"System.Management.Automation.Host.BufferCell", "System.ValueType", objectType},
+		Properties: map[string]any{
+			cellChar: c.Character, cellForeground: color(c.ForegroundColor), cellBackground: color(c.BackgroundColor),
+			cellType: &serialization.PSRPEnum{
+				Type: "System.Management.Automation.Host.BufferCellType", Value: c.Type, ToString: names[c.Type],
+			},
+		},
+	}, nil
+}
+
+func (c BufferCell) parameter() (*serialization.PSObject, error) {
+	if !c.valid() {
+		return nil, errArguments
+	}
+	return &serialization.PSObject{Members: map[string]any{
+		cellChar: c.Character, cellForeground: c.ForegroundColor,
+		cellBackground: c.BackgroundColor, cellType: c.Type,
+	}}, nil
 }
 
 func (c BufferCell) valid() bool {
@@ -161,18 +208,24 @@ func (a CellArray) encode() (*serialization.PSObject, error) {
 	}
 	values := make([]any, len(a.Cells))
 	for i, cell := range a.Cells {
-		if !cell.valid() {
-			return nil, fmt.Errorf("%w: cell %d", errArguments, i)
+		value, err := cell.parameter()
+		if err != nil {
+			return nil, fmt.Errorf("%w: cell %d", err, i)
 		}
-		values[i] = &serialization.PSObject{Members: map[string]any{
-			cellChar: cell.Character, cellForeground: cell.ForegroundColor,
-			cellBackground: cell.BackgroundColor, cellType: cell.Type,
-		}}
+		values[i] = value
+	}
+	return arrayObject([]int32{a.Rows, a.Columns}, values), nil
+}
+
+func arrayObject(dimensions []int32, values []any) *serialization.PSObject {
+	dims := make([]any, len(dimensions))
+	for i, n := range dimensions {
+		dims[i] = n
 	}
 	return &serialization.PSObject{Members: map[string]any{
 		elements: &serialization.TypedList{TypeNames: []string{listType, objectType}, Items: values},
 		lengths: &serialization.TypedList{
-			TypeNames: []string{"System.Int32[]", "System.Array", objectType}, Items: []any{a.Rows, a.Columns},
+			TypeNames: []string{"System.Int32[]", "System.Array", objectType}, Items: dims,
 		},
-	}}, nil
+	}}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/fragments"
 	"github.com/smnsjas/go-psrpcore/host"
+	"github.com/smnsjas/go-psrpcore/internal/psrpversion"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/objects"
 	"github.com/smnsjas/go-psrpcore/serialization"
@@ -120,6 +121,8 @@ type Pipeline struct {
 	doneCh          chan struct{}
 	err             error
 	completionHooks []func()
+	remoteDone      bool
+	signalPending   bool
 
 	// Debug logging
 	slogLogger *slog.Logger
@@ -365,6 +368,15 @@ func (p *Pipeline) State() State {
 	return p.state
 }
 
+// NeedsRemoteStop reports a local failure for which the transport should
+// stop the remote command before releasing it. A pending signal owns that
+// stop. An acknowledged stop or server terminal state needs no more signals.
+func (p *Pipeline) NeedsRemoteStop() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.state == StateFailed && !p.remoteDone && !p.signalPending
+}
+
 // Cancel cancels the pipeline execution locally.
 // This does not send a stop signal to the server.
 func (p *Pipeline) Cancel() {
@@ -426,7 +438,7 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	if err := p.beginStop(nil); err != nil {
 		return err
 	}
-	return p.signalStop(ctx)
+	return p.signalStop(ctx, StateStopped)
 }
 
 func (p *Pipeline) beginStop(reason error) error {
@@ -436,12 +448,26 @@ func (p *Pipeline) beginStop(reason error) error {
 		return fmt.Errorf("%w: cannot stop pipeline that is not running (state=%s)", ErrInvalidState, p.state)
 	}
 	p.state = StateStopping
+	p.signalPending = true
 	p.err = reason
 	return nil
 }
 
-func (p *Pipeline) signalStop(ctx context.Context) error {
+// Keep the dispatcher free to process other commands while the transport
+// acknowledges a protocol stop. Wait retains the original processing error.
+func (p *Pipeline) stopForError(reason error, terminal State) {
+	if p.beginStop(reason) != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+		defer cancel()
+		// signalStop reports transport errors through Wait.
+		_ = p.signalStop(ctx, terminal)
+	}()
+}
 
+func (p *Pipeline) signalStop(ctx context.Context, terminal State) error {
 	transport, ok := p.transport.(interface {
 		SignalPipeline(context.Context, uuid.UUID) error
 	})
@@ -457,11 +483,14 @@ func (p *Pipeline) signalStop(ctx context.Context) error {
 		err = errors.ErrUnsupported
 	}
 	if err != nil {
+		p.mu.Lock()
+		p.signalPending = false
+		p.mu.Unlock()
 		err = fmt.Errorf("signal pipeline: %w", err)
 		p.Fail(err)
 		return err
 	}
-	p.transition(StateStopped, nil)
+	p.transition(terminal, nil, true)
 	return nil
 }
 
@@ -693,24 +722,31 @@ func (p *Pipeline) HandleMessage(msg *messages.Message) error {
 		return p.sendToChannel(p.progressCh, msg, "progress")
 
 	case messages.MessageTypeInformationRecord:
-		return p.sendToChannel(p.informationCh, msg, "information")
+		return p.receiveInformation(msg)
 
 	case messages.MessageTypePipelineState:
 		p.handleState(msg.Data)
 	case messages.MessageTypePipelineHostCall:
-		return p.receiveHostCall(msg)
-	default:
-		// MS-PSRP 3.1.4.3 requires stopping the affected pipeline. Reserve
-		// the stop before returning, but keep the reader free for other
-		// commands while the transport acknowledges the signal.
-		if p.beginStop(fmt.Errorf("unexpected pipeline message %#x", msg.Type)) == nil {
-			go func() {
-				// signalStop reports transport errors through Wait.
-				_ = p.signalStop(p.ctx)
-			}()
+		if err := p.receiveHostCall(msg); err != nil {
+			p.stopForError(fmt.Errorf("handle host call: %w", err), StateFailed)
 		}
+	default:
+		p.stopForError(fmt.Errorf("unexpected pipeline message %#x", msg.Type), StateStopped)
 	}
 	return nil
+}
+
+func (p *Pipeline) receiveInformation(msg *messages.Message) error {
+	if source, ok := p.transport.(interface{ ServerProtocolVersion() string }); ok {
+		// INFORMATION_RECORD was introduced with PSRP 2.3. Transports
+		// resuming an existing session may have no negotiated version.
+		version := source.ServerProtocolVersion()
+		if version != "" && !psrpversion.Supports23(version) {
+			p.stopForError(fmt.Errorf("INFORMATION_RECORD unsupported by PSRP %s", version), StateFailed)
+			return nil
+		}
+	}
+	return p.sendToChannel(p.informationCh, msg, "information")
 }
 
 func (p *Pipeline) receiveHostCall(msg *messages.Message) error {
@@ -723,7 +759,7 @@ func (p *Pipeline) receiveHostCall(msg *messages.Message) error {
 		completedNormally := func() bool { return p.State() == StateCompleted }
 		return transport.QueuePipelineHostCall(p.ctx, msg, completedNormally, func(err error) {
 			if err != nil && p.ctx.Err() == nil {
-				p.Fail(fmt.Errorf("handle host call: %w", err))
+				p.stopForError(fmt.Errorf("handle host call: %w", err), StateFailed)
 			}
 		})
 	}
@@ -735,11 +771,11 @@ func (p *Pipeline) handleState(data []byte) {
 	defer deser.Close()
 	objs, err := deser.Deserialize(data)
 	if err != nil {
-		p.Fail(fmt.Errorf("parse pipeline state: %w", err))
+		p.stopForError(fmt.Errorf("parse pipeline state: %w", err), StateFailed)
 		return
 	}
 	if len(objs) != 1 {
-		p.Fail(fmt.Errorf("parse pipeline state: expected one CLIXML object, got %d", len(objs)))
+		p.stopForError(fmt.Errorf("parse pipeline state: expected one CLIXML object, got %d", len(objs)), StateFailed)
 		return
 	}
 
@@ -756,37 +792,37 @@ func (p *Pipeline) handleState(data []byte) {
 		var ok bool
 		stateVal, ok = value.(int32)
 		if !ok {
-			p.Fail(errors.New("parse pipeline state: missing PipelineState"))
+			p.stopForError(errors.New("parse pipeline state: missing PipelineState"), StateFailed)
 			return
 		}
 		exception, _ = v.Get("ExceptionAsErrorRecord")
 
 	default:
-		p.Fail(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v))
+		p.stopForError(fmt.Errorf("parse pipeline state: unexpected CLIXML type %T", v), StateFailed)
 		return
 	}
 
 	switch messages.PipelineState(stateVal) {
 	case messages.PipelineStateNotStarted:
-		p.transition(StateNotStarted, nil)
+		p.transition(StateNotStarted, nil, true)
 	case messages.PipelineStateRunning:
-		p.transition(StateRunning, nil)
+		p.transition(StateRunning, nil, true)
 	case messages.PipelineStateStopping:
-		p.transition(StateStopping, nil)
+		p.transition(StateStopping, nil, true)
 	case messages.PipelineStateStopped:
-		p.transition(StateStopped, nil)
+		p.transition(StateStopped, nil, true)
 	case messages.PipelineStateCompleted:
-		p.transition(StateCompleted, nil)
+		p.transition(StateCompleted, nil, true)
 	case messages.PipelineStateFailed:
 		errMsg := "pipeline failed on server"
 		if exception != nil {
 			errMsg = fmt.Sprintf("pipeline failed: %v", exception)
 		}
-		p.transition(StateFailed, errors.New(errMsg))
+		p.transition(StateFailed, errors.New(errMsg), true)
 	case messages.PipelineStateDisconnected:
-		p.transition(StateDisconnected, nil)
+		p.transition(StateDisconnected, nil, true)
 	default:
-		p.Fail(fmt.Errorf("parse pipeline state: unknown state %d", stateVal))
+		p.stopForError(fmt.Errorf("parse pipeline state: unknown state %d", stateVal), StateFailed)
 	}
 }
 
@@ -836,8 +872,14 @@ func isTerminal(state State) bool {
 }
 
 // transition updates the state and signals completion if needed.
-func (p *Pipeline) transition(newState State, err error) {
+func (p *Pipeline) transition(newState State, err error, remote bool) {
 	p.mu.Lock()
+	// A local cancellation can finish first. Still record a peer terminal
+	// notice or acknowledgment without changing the caller's original error.
+	if remote && isTerminal(newState) {
+		p.remoteDone = true
+		p.signalPending = false
+	}
 	if p.state == newState || isTerminal(p.state) || (p.state == StateStopping && !isTerminal(newState)) {
 		p.mu.Unlock()
 		return
@@ -879,5 +921,5 @@ func (p *Pipeline) transition(newState State, err error) {
 // Fail transitions the pipeline to StateFailed with the given error.
 // This is used by the runspace pool to signal a fatal transport error.
 func (p *Pipeline) Fail(err error) {
-	p.transition(StateFailed, err)
+	p.transition(StateFailed, err, false)
 }

@@ -52,15 +52,21 @@ func (p *Pool) sendMessages(ctx context.Context, msgs []*messages.Message) error
 		return ctx.Err()
 	}
 	p.mu.RLock()
-	transport := p.transport
+	transport, state := p.transport, p.state
 	p.mu.RUnlock()
+	if !canDispatch(state) || state == StateClosing {
+		return ErrNotOpen
+	}
 
 	if canBatch(msgs) {
 		if send := pipelineBatchSender(transport); send != nil {
 			return p.sendBatch(ctx, send, msgs[0].PipelineID, msgs)
 		}
 	}
+	return p.writeMessages(ctx, transport, msgs)
+}
 
+func (p *Pool) writeMessages(ctx context.Context, transport io.ReadWriter, msgs []*messages.Message) error {
 	for _, msg := range msgs {
 		if err := ctx.Err(); err != nil {
 			return err

@@ -2,11 +2,14 @@ package runspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/pipeline"
+	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
 type hostCallJob struct {
@@ -124,13 +127,7 @@ func (p *Pool) sendHostResponse(
 	}
 	responseCopy := *response
 	responseCopy.CallID, responseCopy.MethodID = call.CallID, call.MethodID
-	response = &responseCopy
-	if job.allowExchange && host.RequiresEncryption(response) && p.EncryptionProvider() == nil {
-		if exchangeErr := p.ExchangeSessionKey(ctx); exchangeErr != nil {
-			return exchangeErr
-		}
-	}
-	data, err := host.EncodeRemoteHostResponseWithEncryption(response, p.EncryptionProvider())
+	data, err := p.encodeHostResponse(ctx, job.allowExchange, &responseCopy)
 	if err != nil {
 		return fmt.Errorf("encode host response: %w", err)
 	}
@@ -141,7 +138,28 @@ func (p *Pool) sendHostResponse(
 	if job.msg.PipelineID == uuid.Nil {
 		return p.sendMessage(ctx, messages.NewRunspaceHostResponse(p.id, data))
 	}
+	// The pipeline may have been stopped while the user was answering or
+	// while the pool was negotiating the session key.
+	if pl, ok := p.Pipeline(job.msg.PipelineID); !ok || pl.State() != pipeline.StateRunning {
+		return nil
+	}
 	return p.sendMessage(ctx, messages.NewPipelineHostResponse(p.id, job.msg.PipelineID, data))
+}
+
+func (p *Pool) encodeHostResponse(
+	ctx context.Context, allowExchange bool, response *host.RemoteHostResponse,
+) ([]byte, error) {
+	// Let the codec discover protected values at any nesting depth. It emits
+	// no bytes on failure and cannot expose a secure value without a key.
+	provider := p.EncryptionProvider()
+	data, err := host.EncodeRemoteHostResponseWithEncryption(response, provider)
+	if allowExchange && provider == nil && errors.Is(err, serialization.ErrNoSessionKey) {
+		if exchangeErr := p.ExchangeSessionKey(ctx); exchangeErr != nil {
+			return nil, exchangeErr
+		}
+		return host.EncodeRemoteHostResponseWithEncryption(response, p.EncryptionProvider())
+	}
+	return data, err
 }
 
 func (p *Pool) callHost(ctx context.Context, call *host.RemoteHostCall) *host.RemoteHostResponse {

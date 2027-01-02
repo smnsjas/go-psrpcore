@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/smnsjas/go-psrpcore/objects"
 )
@@ -28,11 +29,13 @@ func (s *Serializer) serializeDiagnostic(kind, message string, info *objects.Inv
 }
 
 // appendInvocationInfo writes the shared extended properties in MS-PSRP 2.2.3.15.1.
-// Use the public runspace origin and empty pipeline state for metadata the caller
-// cannot supply. Both iteration properties describe the same list.
+// Both iteration properties describe the same list.
 func appendInvocationInfo(fields []remotingProperty, info *objects.InvocationInfo,
 	iterationName string, iterations []int,
 ) []remotingProperty {
+	if iterations == nil {
+		iterations = info.PipelineIterationInfo
+	}
 	state := &TypedList{
 		TypeNames: []string{"System.Int32[]", typeNameArray, typeNameObject},
 		Items:     make([]any, len(iterations)),
@@ -40,19 +43,27 @@ func appendInvocationInfo(fields []remotingProperty, info *objects.InvocationInf
 	for i, n := range iterations {
 		state.Items[i] = safeInt32(n)
 	}
-	origin := &PSRPEnum{Type: "System.Management.Automation.CommandOrigin", ToString: "Runspace", Value: 0}
+	origin := &PSRPEnum{Type: "System.Management.Automation.CommandOrigin", Value: info.CommandOrigin}
+	switch info.CommandOrigin {
+	case 0:
+		origin.ToString = "Runspace"
+	case 1:
+		origin.ToString = "Internal"
+	default:
+		origin.ToString = strconv.FormatInt(int64(info.CommandOrigin), 10)
+	}
 	return append(fields,
 		remotingProperty{"InvocationInfo_BoundParameters", info.BoundParameters},
 		remotingProperty{"InvocationInfo_UnboundArguments", info.UnboundArguments},
 		remotingProperty{"InvocationInfo_CommandOrigin", origin},
-		remotingProperty{"InvocationInfo_ExpectingInput", false},
+		remotingProperty{"InvocationInfo_ExpectingInput", info.ExpectingInput},
 		remotingProperty{"InvocationInfo_InvocationName", cmp.Or(info.InvocationName, info.MyCommand)},
 		remotingProperty{"InvocationInfo_Line", info.Line},
 		remotingProperty{"InvocationInfo_OffsetInLine", safeInt32(info.OffsetInLine)},
 		remotingProperty{"InvocationInfo_HistoryId", info.HistoryID},
 		remotingProperty{"InvocationInfo_PipelineIterationInfo", state},
-		remotingProperty{"InvocationInfo_PipelineLength", int32(0)},
-		remotingProperty{"InvocationInfo_PipelinePosition", int32(0)},
+		remotingProperty{"InvocationInfo_PipelineLength", info.PipelineLength},
+		remotingProperty{"InvocationInfo_PipelinePosition", info.PipelinePosition},
 		remotingProperty{"InvocationInfo_PSScriptRoot", info.PSScriptRoot},
 		remotingProperty{"InvocationInfo_PSCommandPath", info.PSCommandPath},
 		remotingProperty{"InvocationInfo_PositionMessage", info.PositionMessage},

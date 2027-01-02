@@ -2,6 +2,7 @@ package serialization
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/smnsjas/go-psrpcore/objects"
@@ -110,37 +111,54 @@ func CommandToPSObject(c *objects.Command) *PSObject {
 		useLocalScope = c.UseLocalScope
 	}
 
-	const pipelineResult = "System.Management.Automation.Runspaces.PipelineResultTypes"
-	none := &PSRPEnum{Type: pipelineResult, Value: 0, ToString: "None"}
-	output := &PSRPEnum{Type: pipelineResult, Value: 1, ToString: "Output"}
-	errorStream := &PSRPEnum{Type: pipelineResult, Value: 2, ToString: "Error"}
-	legacyFrom, legacyTo := none, none
-	mergeError, mergeOther := none, none
-	switch strings.ToLower(c.MergeMyResult) {
-	case "", "none":
-	case "error":
-		legacyFrom, legacyTo = errorStream, output
-		mergeError = output
-	case "all":
-		mergeError, mergeOther = output, output
-	default:
-		return &PSObject{encodeErr: fmt.Errorf("unsupported pipeline result merge %q", c.MergeMyResult)}
+	var merge objects.CommandRedirection
+	if c.Redirection != nil {
+		merge = *c.Redirection
+	} else {
+		switch strings.ToLower(c.MergeMyResult) {
+		case "", "none":
+		case "error":
+			merge = objects.CommandRedirection{From: 2, To: 1, Error: 1}
+		case "all":
+			merge = objects.CommandRedirection{Error: 1, Warning: 1, Verbose: 1, Debug: 1, Information: 1}
+		default:
+			return &PSObject{encodeErr: fmt.Errorf("unsupported pipeline result merge %q", c.MergeMyResult)}
+		}
+	}
+	// Most commands use the same None value on every stream.
+	none := &PSRPEnum{Type: pipelineResultType, ToString: "None"}
+	pipelineResult := func(value int32) *PSRPEnum {
+		if value == 0 {
+			return none
+		}
+		e := &PSRPEnum{Type: pipelineResultType, Value: value}
+		switch value {
+		case 1:
+			e.ToString = "Output"
+		case 2:
+			e.ToString = "Error"
+		default:
+			e.ToString = strconv.FormatInt(int64(value), 10)
+		}
+		return e
 	}
 	return remotingProperties(
 		remotingProperty{"Cmd", c.Name},
 		remotingProperty{"IsScript", c.IsScript},
 		remotingProperty{"UseLocalScope", useLocalScope},
-		remotingProperty{"MergeMyResult", legacyFrom},
-		remotingProperty{"MergeToResult", legacyTo},
-		remotingProperty{"MergePreviousResults", none},
-		remotingProperty{"MergeError", mergeError},
-		remotingProperty{"MergeWarning", mergeOther},
-		remotingProperty{"MergeVerbose", mergeOther},
-		remotingProperty{"MergeDebug", mergeOther},
-		remotingProperty{"MergeInformation", mergeOther},
+		remotingProperty{"MergeMyResult", pipelineResult(merge.From)},
+		remotingProperty{"MergeToResult", pipelineResult(merge.To)},
+		remotingProperty{"MergePreviousResults", pipelineResult(merge.Previous)},
+		remotingProperty{"MergeError", pipelineResult(merge.Error)},
+		remotingProperty{"MergeWarning", pipelineResult(merge.Warning)},
+		remotingProperty{"MergeVerbose", pipelineResult(merge.Verbose)},
+		remotingProperty{"MergeDebug", pipelineResult(merge.Debug)},
+		remotingProperty{"MergeInformation", pipelineResult(merge.Information)},
 		remotingProperty{"Args", newPSObjectList(params)},
 	)
 }
+
+const pipelineResultType = "System.Management.Automation.Runspaces.PipelineResultTypes"
 
 // CommandParameterToPSObject preserves the name and value of a command argument.
 // A nil name marks a positional argument, including explicit null arguments.

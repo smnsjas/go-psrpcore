@@ -22,18 +22,23 @@ type ExceptionInfo struct {
 
 // InvocationInfo contains command invocation details.
 type InvocationInfo struct {
-	MyCommand        string
-	BoundParameters  map[string]any
-	UnboundArguments []any
-	ScriptLineNumber int
-	OffsetInLine     int
-	HistoryID        int64
-	ScriptName       string
-	Line             string
-	PositionMessage  string
-	PSScriptRoot     string
-	PSCommandPath    string
-	InvocationName   string
+	MyCommand             string
+	BoundParameters       map[string]any
+	UnboundArguments      []any
+	ScriptLineNumber      int
+	OffsetInLine          int
+	HistoryID             int64
+	ScriptName            string
+	Line                  string
+	PositionMessage       string
+	PSScriptRoot          string
+	PSCommandPath         string
+	InvocationName        string
+	CommandOrigin         int32 // Runspace (0) or Internal (1).
+	ExpectingInput        bool
+	PipelineLength        int32
+	PipelinePosition      int32
+	PipelineIterationInfo []int
 }
 
 // CategoryInfo contains error category information.

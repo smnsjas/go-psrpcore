@@ -9,8 +9,49 @@ import (
 
 	"github.com/smnsjas/go-psrpcore/objects"
 	"github.com/smnsjas/go-psrpcore/pipeline"
+	"github.com/smnsjas/go-psrpcore/runspace"
 	"github.com/smnsjas/go-psrpcore/serialization"
 )
+
+func TestPowerShellPoolControls(t *testing.T) {
+	path, err := PowerShellPath()
+	if err != nil {
+		t.Skipf("pwsh unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	session, err := Open(ctx, path, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSession(t, session)
+	checkPoolControls(ctx, t, session.Pool)
+}
+
+func checkPoolControls(ctx context.Context, t *testing.T, pool *runspace.Pool) {
+	t.Helper()
+	if ok, err := pool.UpdateMaxRunspaces(ctx, 2); err != nil || !ok {
+		t.Fatalf("raise maximum: accepted=%t, err=%v", ok, err)
+	}
+	if ok, err := pool.UpdateMinRunspaces(ctx, 2); err != nil || !ok {
+		t.Fatalf("raise minimum: accepted=%t, err=%v", ok, err)
+	}
+	if n, err := pool.QueryAvailableRunspaces(ctx); err != nil || n != 2 {
+		t.Fatalf("available after resize = %d, %v", n, err)
+	}
+	if ok, err := pool.UpdateMinRunspaces(ctx, 1); err != nil || !ok {
+		t.Fatalf("restore minimum: accepted=%t, err=%v", ok, err)
+	}
+	if ok, err := pool.UpdateMaxRunspaces(ctx, 1); err != nil || !ok {
+		t.Fatalf("restore maximum: accepted=%t, err=%v", ok, err)
+	}
+	if ok, err := pool.ResetRunspaceState(ctx); err != nil || !ok {
+		t.Fatalf("reset: accepted=%t, err=%v", ok, err)
+	}
+	if n, err := pool.QueryAvailableRunspaces(ctx); err != nil || n != 1 {
+		t.Fatalf("available after reset = %d, %v", n, err)
+	}
+}
 
 func TestPowerShellMetadataAndStop(t *testing.T) {
 	path, err := PowerShellPath()
@@ -41,6 +82,16 @@ func TestPowerShellMetadataAndStop(t *testing.T) {
 		}
 		if len(commands) != 1 {
 			t.Fatalf("metadata returned %d commands, want 1", len(commands))
+		}
+		assertDateMetadata(t, commands[0])
+	})
+	t.Run("filtered metadata", func(t *testing.T) {
+		commands, err := session.Pool.QueryCommandMetadata(ctx, runspace.MetadataQuery{
+			Names: []string{dateCommand}, Namespaces: []string{"Microsoft.PowerShell.Utility"},
+			CommandType: new(int32(8)), Arguments: []any{"2026-01-01"},
+		})
+		if err != nil || len(commands) != 1 {
+			t.Fatalf("filtered metadata returned %d commands: %v", len(commands), err)
 		}
 		assertDateMetadata(t, commands[0])
 	})

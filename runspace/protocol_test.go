@@ -112,7 +112,7 @@ func TestConnectOptionalLimits(t *testing.T) {
 
 func TestStreamConnectLimits(t *testing.T) {
 	tr := newMockTransport()
-	p := New(tr, uuid.New())
+	p := New(idlePeer{tr}, uuid.New())
 	defer p.cancel()
 	queuePoolData(t, tr, p, messages.MessageTypeSessionCapability, peerCapability)
 	queuePoolData(t, tr, p, messages.MessageTypeRunspacePoolInitData, `<Obj RefId="0"><MS><I32 N="MaxRunspaces">6</I32></MS></Obj>`)

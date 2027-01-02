@@ -256,10 +256,23 @@ func TestStateTransitions(t *testing.T) {
 	}
 }
 
+// An idle peer keeps the stream open after its last handshake message.
+// Returning EOF here would tell the dispatcher the connection was lost.
+type idlePeer struct{ *mockTransport }
+
+func (tr idlePeer) ReadContext(ctx context.Context, data []byte) (int, error) {
+	if tr.readBuf.Len() == 0 {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return tr.Read(data)
+}
+
 func TestOpenSuccess(t *testing.T) {
 	transport := newMockTransport()
 	poolID := uuid.New()
-	pool := New(transport, poolID)
+	pool := New(idlePeer{transport}, poolID)
+	defer pool.cancel()
 
 	// Queue server responses
 	capabilityData := []byte(`<?xml version="1.0" encoding="utf-8"?>
@@ -587,7 +600,8 @@ func TestSetHost(t *testing.T) {
 func TestHostCallbackDuringOpen(t *testing.T) {
 	transport := newMockTransport()
 	poolID := uuid.New()
-	pool := New(transport, poolID)
+	pool := New(idlePeer{transport}, poolID)
+	defer pool.cancel()
 
 	// Queue server responses including a host callback
 	capabilityData := []byte(`<?xml version="1.0" encoding="utf-8"?>

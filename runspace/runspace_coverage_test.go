@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/pipeline"
 )
 
 // TestSetLogger verifies the SetLogger method
@@ -77,6 +78,15 @@ func TestDisconnect(t *testing.T) {
 	err := pool.Disconnect()
 	if err == nil {
 		t.Error("Expected error when disconnecting unopened pool")
+	}
+	pool.ResumeOpened()
+	defer pool.cancel()
+	pl := adoptHostPipeline(t, pool)
+	if err = pool.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if pl.State() != pipeline.StateDisconnected || pl.NeedsRemoteStop() || transport.writeBuf.Len() != 0 {
+		t.Fatalf("detached pipeline state=%s, needs stop=%t", pl.State(), pl.NeedsRemoteStop())
 	}
 }
 

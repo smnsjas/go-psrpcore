@@ -337,13 +337,22 @@ func TestDisconnectDropsDelayedDispatch(t *testing.T) {
 		if err := p.Disconnect(); err != nil {
 			t.Fatal(err)
 		}
+		if _, open := <-events; open {
+			t.Fatal("event subscription survived disconnect")
+		}
 		p.SetTransport(quietConnectTransport{})
 		p.ResumeOpened()
+		resumed := p.UserEvents()
 		p.StartDispatchLoop()
 		close(logger.resume)
 		synctest.Wait()
-		if len(events) != 0 || p.State() != StateOpened {
+		if events == resumed || len(resumed) != 0 || p.State() != StateOpened {
 			t.Fatal("detached reader delivered a stale event to the resumed pool")
+		}
+		event := &messages.Message{Type: messages.MessageTypeUserEvent, RunspaceID: p.ID()}
+		p.deliverUserEvent(t.Context(), event)
+		if <-resumed != event {
+			t.Fatal("new attachment lost its event")
 		}
 	})
 }

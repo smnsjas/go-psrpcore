@@ -123,7 +123,7 @@ func (p *Pool) sendHostResponse(
 		return err
 	}
 	if response == nil {
-		return fmt.Errorf("missing response for host method %v", call.MethodID)
+		return fmt.Errorf("%w: missing response for host method %v", ErrProtocolViolation, call.MethodID)
 	}
 	responseCopy := *response
 	responseCopy.CallID, responseCopy.MethodID = call.CallID, call.MethodID
@@ -157,9 +157,12 @@ func (p *Pool) encodeHostResponse(
 		if exchangeErr := p.ExchangeSessionKey(ctx); exchangeErr != nil {
 			return nil, exchangeErr
 		}
-		return host.EncodeRemoteHostResponseWithEncryption(response, p.EncryptionProvider())
+		data, err = host.EncodeRemoteHostResponseWithEncryption(response, p.EncryptionProvider())
 	}
-	return data, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrProtocolViolation, err)
+	}
+	return data, nil
 }
 
 func (p *Pool) callHost(ctx context.Context, call *host.RemoteHostCall) *host.RemoteHostResponse {
